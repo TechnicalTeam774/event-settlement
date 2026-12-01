@@ -22,7 +22,9 @@ var ES_BANK_SEED = [
   ['HSBC', 'HSBC'], ['vodafone cash', 'MIDG'], ['MIDG', 'MIDG'],
   ['البنك العربي الافريقي الدولي', 'AAIB'], ['البنك العربي الافريقي', 'AAIB'], ['AAIB', 'AAIB'],
   ['مصرف ابو ظبي الاسلامي', 'ADIB'], ['ADIB', 'ADIB'], ['Al Baraka Bank', 'ABRK'], ['ABRK', 'ABRK'],
-  ['NBK', 'NBK'], ['فيصل الاسلامي', 'FAIB'], ['FAIB', 'FAIB']
+  ['NBK', 'NBK'], ['فيصل الاسلامي', 'FAIB'], ['FAIB', 'FAIB'],
+  ['BM', 'MISR'], ['بنك مصر', 'MISR'], ['البنك الاهلي', 'NBE'], ['البنك الاهلي المصري', 'NBE'],
+  ['البنك التجاري الدولي', 'CIB'], ['فودافون كاش', 'MIDG']
 ];
 var ES_BANK_HEADERS = ['InstructionID', 'EndtoEndId', 'NationalID', 'CreditorName', 'CreditorAccountNumber',
   'CreditorBank', 'CreditorBankBranch', 'TransactionAmount', 'TransactionPurpose', 'Comments', 'Email', 'bank masr'];
@@ -316,6 +318,9 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
       same.map(function (a) { return a.batch; }).join(', ') + '. Make sure it is not a repeat');
   }
   if (L.manualDates) W.push('"Days to settle" not readable: using the From/To typed in the line');
+  if (L.salesNotes && L.salesNotes.length) W.push('Note in the Sales file: ' + L.salesNotes.join(' | ') + '. Add it as an adjustment if it changes the amount');
+  if (L.accountFixedFrom) W.push('Wallet number written as ' + L.accountFixedFrom + ' in the Sales file; using ' + L.account);
+  else if (L.isWallet && L.account && !/^01\d{9}$/.test(L.account)) W.push('Wallet number should be 11 digits starting with 01');
   if (L.parsedDates) I.push('Dates read from "Days to settle"');
 
   var mids = {};
@@ -882,13 +887,15 @@ function esParseSalesGrid_(grid, bankSt, todayKey) {
       acc: find(function (c) { return /account (number|no)|iban|acc(oun)?t? ?(no|num)/.test(c) || c === 'account'; }),
       holder: find(function (c) { return /holder|beneficiary|creditor name/.test(c); }),
       bank: find(function (c) { return /^bank( name)?$|bank name/.test(c); }),
-      days: find(function (c) { return /day/.test(c); }),
+      days: (function () { var d = find(function (c) { return /day/.test(c); }); return d >= 0 ? d : find(function (c) { return /^dates?$|^date /.test(c); }); })(),
       mid: find(function (c) { return /^mid$/.test(c); }),
       amount: find(function (c) { return /amount/.test(c); }),
       from: find(function (c) { return /^from/.test(c); }),
       to: find(function (c) { return /^to$|^to date/.test(c); })
     };
   }
+  var used = {};
+  Object.keys(idx).forEach(function (k) { if (idx[k] >= 0) used[idx[k]] = 1; });
   var lines = [], start = hdrAt + 1;
   for (var r = start; r < grid.length; r++) {
     var v = grid[r] || [];
@@ -896,8 +903,9 @@ function esParseSalesGrid_(grid, bankSt, todayKey) {
     var tid = esNormTid_(cell(idx.tid)), brand = String(cell(idx.brand)).replace(/[\s\u00A0]+/g, ' ').trim();
     if (!tid && !brand) continue;
     if (!tid && /tid/i.test(String(cell(idx.tid)))) continue;
-    var L = { row: lines.length + 1, srcRow: r + 1, brand: brand, tid: tid, daysText: String(cell(idx.days)).trim() };
-    var pr = esParseDays_(cell(idx.days), todayKey);
+    var dcell = cell(idx.days), dkey = typeof dcell === 'number' || (dcell && typeof dcell === 'object') ? esCellKey_(dcell) : null;
+    var L = { row: lines.length + 1, srcRow: r + 1, brand: brand, tid: tid, daysText: dkey ? esKeyLabel_(dkey) : String(dcell).replace(/\s+/g, ' ').trim() };
+    var pr = dkey ? { from: dkey, to: dkey } : esParseDays_(dcell, todayKey);
     var fk = esCellKey_(cell(idx.from)), tk = esCellKey_(cell(idx.to));
     if (!pr.error) { L.from = pr.from; L.to = pr.to; L.parsedDates = true; }
     else if (fk && tk) { L.from = fk; L.to = tk; L.manualDates = true; }
@@ -909,6 +917,26 @@ function esParseSalesGrid_(grid, bankSt, todayKey) {
     L.accountIsNumber = typeof acc === 'number';
     L.account = typeof acc === 'number' ? esNumToPlain_(acc) : String(acc).replace(/[\s\u00A0]/g, '');
     L.holder = String(cell(idx.holder)).replace(/[\s\u00A0]+/g, ' ').trim();
+    var bn = esNormText_(L.bankName);
+    L.isWallet = L.bankCode === 'MIDG' || /cash|wallet|كاش|محفظه/.test(bn);
+    if (L.isWallet && L.account) {
+      var dg = L.account.replace(/\D/g, ''), fixed = dg;
+      if (/^20\d{10}$/.test(dg)) fixed = '0' + dg.slice(2);
+      else if (/^0020\d{10}$/.test(dg)) fixed = '0' + dg.slice(4);
+      else if (/^1\d{9}$/.test(dg)) fixed = '0' + dg;
+      if (fixed !== L.account) { L.accountFixedFrom = L.account; L.account = fixed; L.accountIsNumber = false; }
+    }
+    var notes = [];
+    for (var j = 0; j < v.length; j++) {
+      if (used[j]) continue;
+      var nv = v[j];
+      if (nv === '' || nv === null || nv === undefined) continue;
+      var txt = typeof nv === 'number' ? esFmtC_(Math.round(nv * 100)) : (typeof nv === 'object' ? '' : String(nv).replace(/\s+/g, ' ').trim());
+      if (!txt) continue;
+      var hh = cols && cols[j] ? String(grid[hdrAt][j]).trim() : '';
+      notes.push(hh ? hh + ': ' + txt : txt);
+    }
+    L.salesNotes = notes;
     L.salesMid = String(cell(idx.mid)).trim();
     var sa = idx.amount >= 0 && cell(idx.amount) !== '' ? esNum_(cell(idx.amount)) : NaN;
     L.salesAmtC = isNaN(sa) ? null : Math.round(sa * 100);

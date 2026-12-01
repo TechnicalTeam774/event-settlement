@@ -446,11 +446,11 @@ function tidRangeInputs() {
     '<button class="btn" data-action="tid-all-unpaid" style="margin-bottom:19px">All unpaid dates</button></div>';
 }
 
+/** Bank code: pick a known code or type a new one (the bank's code in the bulk file). */
 function bankSelect(bind, value) {
-  var codes = S.log.bankState.list;
-  return '<select data-bind="' + bind + '"><option value="">-</option>' + codes.map(function (c) {
-    return '<option' + (c === value ? ' selected' : '') + '>' + esc(c) + '</option>';
-  }).join('') + (value && codes.indexOf(value) < 0 ? '<option selected>' + esc(value) + '</option>' : '') + '</select>';
+  return '<input type="text" list="bankcodes" autocomplete="off" spellcheck="false" placeholder="Code" style="width:96px;text-transform:uppercase" ' +
+    'data-bind="' + bind + '" value="' + esc(value || '') + '">' +
+    '<datalist id="bankcodes">' + S.log.bankState.list.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist>';
 }
 
 function tidTrxList() {
@@ -1281,6 +1281,7 @@ root.addEventListener('change', function (e) {
   }
   if (p[0] === 'tid') {
     if (p[1] === 'from' || p[1] === 'to' || p[1] === 'payKey') S.tid[p[1]] = dk;
+    else if (p[1] === 'bankCode') S.tid.bankCode = v.trim().toUpperCase();
     else S.tid[p[1]] = v;
     if (S.tid.from && S.tid.to && S.tid.from > S.tid.to) { var x = S.tid.from; S.tid.from = S.tid.to; S.tid.to = x; }
     S.tid.pick = false; S.tid.alert = null;
@@ -1298,7 +1299,8 @@ root.addEventListener('change', function (e) {
       if (L.from && L.to) { L.dateError = null; L.parsedDates = false; L.manualDates = true; }
     } else if (p[1] === 'adj') { L.adjText = v; var adj = parseAdj(v); L.adjC = adj.c; L.adjInvalid = adj.bad; }
     else if (p[1] === 'reason') L.adjReason = v.trim();
-    else if (p[1] === 'bankCode' && v) {
+    else if (p[1] === 'bankCode' && v.trim()) {
+      v = v.trim().toUpperCase();
       L.bankCode = v;
       if (L.bankName && !S.demo) {
         modal({ title: 'Remember this bank?', html: '<p>Use code <b>' + esc(v) + '</b> every time Sales writes "<span dir="auto">' + esc(L.bankName) + '</span>"? It is saved in the Banks tab of the Payout Log.</p>', ok: 'Remember' })
