@@ -102,6 +102,62 @@ GoogleAuth.prototype.signOut = function () {
   this.token = null; this.expiresAt = 0;
 };
 
+/*
+ * Portal sign-in: no login of this tool's own. Who you are comes from the FinOps portal session (kit.js);
+ * the Google Sheets permission is the portal's own token ("Kashier Financial Ops" app), shared in this browser tab.
+ * When the tab has no valid token yet, one click asks Google for it for the same account (no password, no account picker
+ * after the first time), and the portal gets it too.
+ */
+var PORTAL_CLIENT = '70393119624-fcrkknbsubmp2td2o4memo81hp0hiu6r.apps.googleusercontent.com';
+var PORTAL_TOK = 'kfo.portal.tok';
+var SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
+function PortalAuth() {
+  var s = root.KFO && root.KFO.session ? root.KFO.session() : null;
+  this.email = s ? s.email : ''; this.role = s ? s.role : ''; this.name = s && s.name ? s.name : '';
+  this.token = null; this.expiresAt = 0; this._tc = null; this._pending = null;
+  this.restore();
+}
+PortalAuth.prototype.restore = function () {
+  var t = null;
+  try { t = JSON.parse(root.sessionStorage.getItem(PORTAL_TOK) || 'null'); } catch (e) { t = null; }
+  if (t && t.token && t.exp > Date.now() + 60000 && String(t.scope || '').split(' ').indexOf(SHEETS_SCOPE) >= 0) {
+    this.token = t.token; this.expiresAt = t.exp; return true;
+  }
+  return false;
+};
+PortalAuth.prototype.ready = function () { return !!(root.google && root.google.accounts && root.google.accounts.oauth2); };
+PortalAuth.prototype.validFor = function (ms) { if (!this.token || Date.now() + (ms || 0) >= this.expiresAt) this.restore(); return !!this.token && Date.now() + (ms || 0) < this.expiresAt; };
+/** Must run inside a click handler (Google opens a small window, which closes by itself). */
+PortalAuth.prototype.signIn = function () {
+  var self = this;
+  return new Promise(function (resolve, reject) {
+    if (!self.ready()) { reject(new Error('Google did not load. Check the connection and reload the page.')); return; }
+    self._pending = { resolve: resolve, reject: reject };
+    if (!self._tc) {
+      self._tc = root.google.accounts.oauth2.initTokenClient({
+        client_id: PORTAL_CLIENT, scope: SCOPES,
+        callback: function (r) {
+          var p = self._pending; self._pending = null; if (!p) return;
+          if (r.error) { p.reject(new Error(r.error_description || r.error)); return; }
+          var scope = r.scope || SCOPES;
+          if (String(scope).split(' ').indexOf(SHEETS_SCOPE) < 0) { p.reject(new Error('Google did not give access to Google Sheets. Tick the Sheets permission and try again.')); return; }
+          self.token = r.access_token; self.expiresAt = Date.now() + (Number(r.expires_in) || 3600) * 1000;
+          try { root.sessionStorage.setItem(PORTAL_TOK, JSON.stringify({ token: self.token, exp: self.expiresAt, scope: scope })); } catch (e) { /* ignore */ }
+          p.resolve(self.token);
+        },
+        error_callback: function (err) {
+          var p = self._pending; self._pending = null; if (!p) return;
+          p.reject(new Error(err && err.type === 'popup_closed' ? 'The Google window was closed before finishing.'
+            : err && err.type === 'popup_failed_to_open' ? 'The browser blocked the Google window. Allow pop-ups for this site.'
+            : (err && err.message) || 'Google did not answer.'));
+        }
+      });
+    }
+    self._tc.requestAccessToken({ prompt: '', login_hint: self.email || undefined });
+  });
+};
+PortalAuth.prototype.signOut = function () { this.token = null; this.expiresAt = 0; };
+
 /** Demo / test stand-in for GoogleAuth. */
 function DemoAuth(email) { this.token = 'demo-token'; this.expiresAt = Infinity; this.email = email || 'you@example.com'; this.name = 'Demo user'; }
 DemoAuth.prototype.ready = function () { return true; };
@@ -652,7 +708,7 @@ Store.prototype.payoutTransactions = function (lines) {
     });
 };
 
-var api = { GoogleAuth: GoogleAuth, DemoAuth: DemoAuth, SheetsClient: SheetsClient, Store: Store, LOG_HEADERS: LOG_HEADERS,
+var api = { GoogleAuth: GoogleAuth, PortalAuth: PortalAuth, PORTAL_TOK: PORTAL_TOK, DemoAuth: DemoAuth, SheetsClient: SheetsClient, Store: Store, LOG_HEADERS: LOG_HEADERS,
   quoteTab: quoteTab, firstRowOf: firstRowOf, nowLabel: nowLabel };
 if (typeof module === 'object' && module.exports) module.exports = api;
 else root.ESSheets = api;

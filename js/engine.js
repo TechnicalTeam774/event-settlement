@@ -7,6 +7,8 @@
  *  - A transaction counts on its own calendar date (no midnight cut-off).
  *  - A row whose "Settleted" cell is anything other than "0" / empty is PAID and is never counted again.
  *  - The same TRX ID (TX-...) on more than one row is counted once.
+ *  - Only Approved PAYMENT and REFUND rows carry money. VOID, REVERSAL and anything not Approved are
+ *    never counted (a REFUND always reduces the amount, whatever sign the export gives it).
  *  - Payout date written in "Settleted" as text "dd-Mon yyyy", e.g. "23-Nov 2026" (the team's format).
  */
 (function (root) {
@@ -26,8 +28,91 @@ var ES_BANK_SEED = [
   ['BM', 'MISR'], ['بنك مصر', 'MISR'], ['البنك الاهلي', 'NBE'], ['البنك الاهلي المصري', 'NBE'],
   ['البنك التجاري الدولي', 'CIB'], ['فودافون كاش', 'MIDG']
 ];
+// Wallets: Vodafone Cash, Etisalat (e&) Cash, Orange Cash, WE Pay ... all go through one code, MEEZA Digital (MIDG).
+ES_BANK_SEED = ES_BANK_SEED.concat([
+  ['etisalat cash', 'MIDG'], ['e& cash', 'MIDG'], ['e&cash', 'MIDG'], ['orange cash', 'MIDG'], ['we pay', 'MIDG'], ['wepay', 'MIDG'],
+  ['vodafone', 'MIDG'], ['etisalat', 'MIDG'], ['orange', 'MIDG'], ['wallet', 'MIDG'], ['meeza digital', 'MIDG'], ['meeza', 'MIDG'],
+  ['اتصالات كاش', 'MIDG'], ['اورنج كاش', 'MIDG'], ['وي باي', 'MIDG'], ['محفظه', 'MIDG'], ['محفظة', 'MIDG'], ['فودافون', 'MIDG'],
+  ['العربي الافريقي', 'AAIB'], ['البنك العربي الأفريقي', 'AAIB'], ['arab african', 'AAIB'],
+  ['banque du caire', 'BDC'], ['bank of alexandria', 'BOA'], ['alex bank', 'BOA'], ['alexbank', 'BOA'],
+  ['first abu dhabi bank', 'FAB'], ['التجاري وفا', 'BBE'], ['التجاري وفا بنك', 'BBE'], ['attijariwafa', 'BBE'],
+  ['arab investment bank', 'AIB'], ['ahly united bank', 'AUB'], ['misr iran development bank', 'MIDB'],
+  ['الاهلي', 'NBE'], ['بنك الاهلي', 'NBE'], ['الاهلي المصري', 'NBE'], ['ahly', 'NBE'], ['al ahly', 'NBE'],
+  ['banque misr', 'MISR'], ['bank misr', 'MISR'], ['qnb alahli', 'QNB'], ['adib', 'ADIB'], ['cib egypt', 'CIB']
+]);
+
+/** Banks in Egypt: [code used in the bank file, SWIFT BIC, English name, Arabic name] (CBE bank branches file). */
+var ES_BANKS = [
+["AAIB", "ARAIEGCXXXX", "Arab African International Bank", "البنك العربى الافريقى الدولى"],
+["ABC", "EAABEGCXXXX", "Arab Banking Corporation - Egypt S.A.E", "بنك المؤسسة العربية المصرفية – مصر"],
+["ABK", "ECBAEGCAXXX", "Al Ahli Bank of Kuwait – Egypt", "بنك الأهلي الكويتي - مصر"],
+["ABRK", "ABRKEGCAXXX", "Al Baraka Bank Egypt B.S.C.", "بنك البركة - مصر"],
+["ADCB", "ADCBEGCXXXX", "Abu Dhabi Commercial Bank - Egypt", "بنك ابو ظبى التجارى – مصر"],
+["ADIB", "ABDIEGCAXXX", "Abu Dhabi Islamic Bank – Egypt", "بنك أبو ظبى الاسلامى - مصر"],
+["AIB", "AINBEGCAXXX", "BANK NXT", "بنك نكست التجاري"],
+["ARAB", "ARABEGCXXXX", "Arab Bank PLC", "البنك العربى"],
+["ARIB", "ARIBEGCXXXX", "Arab International Bank", "المصرف العربي الدولي"],
+["AUB", "DEIBEGCXXXX", "Ahli United Bank", "البنك الأهلي المتحد"],
+["BBE", "BCBIEGCXXXX", "Attijariwafa Bank Egypt", "التجاري وفابنك إيجيبت ش.م.م"],
+["BDC", "BCAIEGCXXXX", "Banque Du Caire", "بنك القاهرة"],
+["BOA", "ALEXEGCXXXX", "Alex Bank Egypt", "بنك الأسكندرية"],
+["CAE", "AGRIEGCXXXX", "Credit Agricole Egypt S.A.E", "بنك كريدى أجريكول"],
+["CBE", "CBEGEGCXXXX", "Central Bank Of Egypt", "البنك المركزي المصري"],
+["CIB", "CIBEEGCXXXX", "Commercial International Bank - Egypt S.A.E", "البنك التجارى الدولى"],
+["CITI", "CITIEGCXXXX", "Citi Bank N.A. Egypt", "سيتي بنك ان ايه - مصر"],
+["EALB", "ARLBEGCAXXX", "Egyptian Arab Land Bank", "البنك العقارى المصرى العربى"],
+["EDBE", "EXDEEGCXXXX", "Export Development Bank of Egypt", "البنك المصرى لتنمية الصادرات"],
+["EGB", "EGGBEGCAXXX", "Egyptian Gulf Bank", "البنك المصرى الخليجى"],
+["ENBD", "EBILEGCXXXX", "Emirates National Bank of Dubai", "بنك الإمارات دبي الوطنى"],
+["FAAE", "FAAEEGCXXXX", "Financial Affairs Authority", "هيئة الشئون المالية"],
+["FAB", "NBADEGCAXXX", "FAB Misr S.A.E.", "بنك أبو ظبي الأول – مصر"],
+["FAIB", "FIEGEGCXXXX", "Faisal Islamic Bank of Egypt", "بنك فيصل الإسلامى المصرى"],
+["HDB", "HDBKEGCAXXX", "Housing And Development Bank", "بنك التعمير والإسكان"],
+["HSBC", "EBBKEGCXXXX", "HSBC Bank Egypt S.A.E", "بنك اتش اس بى سى مصر"],
+["IDB", "DIBBEGCAXXX", "Industrial Development Bank", "بنك التنمية الصناعية"],
+["MASH", "MSHQEGCAXXX", "Mashreq Bank", "بنك المشرق"],
+["MCDR", "MCSDEGCAXXX", "Misr for Central Clearing Depository and Registry", "شركه مصر المقاصه"],
+["MIDB", "MIDBEGCXXXX", "MIDBANK", "ميد بنك"],
+["MIDG", "MDIGEGCXXXX", "MEEZA Digital", "ميزه ديجيتال"],
+["MISR", "BMISEGCXXXX", "Banque Misr", "بنك مصر"],
+["NBE", "NBEGEGCXXXX", "National Bank of Egypt", "البنك الأهلي المصري"],
+["NBG", "ETHNEGCAXXX", "National Bank of Greece", "البنك الأهلي اليوناني"],
+["NBK", "WABAEGCXXXX", "National Bank of Kuwait – Egypt", "بنك الكويت الوطنى - مصر"],
+["NIB", "NINBEGCAXXX", "National Investment Bank", "بنك الاستثمار القومى"],
+["NSB", "NSOBEGC1XXX", "Nasser Social Bank", "بنك ناصر الاجتماعي"],
+["PDAC", "BDACEGCAXXX", "Agricultural Bank of Egypt", "البنك الزراعي المصري"],
+["POST", "PSTEEGCXXXX", "Egypt Post", "البريد المصري"],
+["QNB", "QNBAEGCXXXX", "Qatar National Bank Alahli", "بنك قطر الوطنى الأهلى"],
+["SAIB", "SBNKEGCXXXX", "Societe Arabe Internationale De Banque", "بنك الشركة العربية المصرفية الدولية"],
+["SCB", "SUCAEGCXXXX", "Suez Canal Bank", "بنك قناة السويس"],
+["SCBE", "SCBLEGCAXXX", "Standard Chartered", "ستاندرد تشارترد"],
+["UB", "UBOEEGCXXXX", "The United Bank", "المصرف المتحد"]
+];
+ES_BANKS.forEach(function (b) { ES_BANK_SEED.push([b[0], b[0]], [b[2], b[0]], [b[3], b[0]]); });
+var ES_SWIFT = {};
+ES_BANKS.forEach(function (b) { ES_SWIFT[b[0]] = b[1]; });
+
+/** Bank file layout (Banque Misr bulk transfer template, yellow columns = the ones the tool fills). */
 var ES_BANK_HEADERS = ['InstructionID', 'EndtoEndId', 'NationalID', 'CreditorName', 'CreditorAccountNumber',
-  'CreditorBank', 'CreditorBankBranch', 'TransactionAmount', 'TransactionPurpose', 'Comments', 'Email', 'bank masr'];
+  'CreditorBank', 'CreditorBankBranch', 'TransactionAmount', 'TransactionPurpose', 'Comments', 'Email'];
+var ES_BANK_YELLOW = [3, 4, 5, 7];
+
+/** Transaction types that carry money to the vendor. An empty Type (old rows) counts as PAYMENT. */
+var ES_MONEY_TYPES = { '': 1, 'PAYMENT': 1, 'REFUND': 1 };
+function esTypeOk_(type) { return !!ES_MONEY_TYPES[String(type || '').trim().toUpperCase()]; }
+function esApproved_(status) { return /^approved/i.test(String(status || '').trim()); }
+/** Counts toward a payout: Approved and PAYMENT/REFUND. */
+function esCounts_(r) { return esApproved_(r.status) && esTypeOk_(r.type); }
+/** Settlement amount in piasters, a refund always negative. */
+function esSignedC_(type, c) { return String(type || '').trim().toUpperCase() === 'REFUND' ? -Math.abs(c) : c; }
+
+/** Same day, `shift` months later or earlier; null if that day does not exist. */
+function esShiftMonth_(k, shift) {
+  if (!k) return null;
+  var p = esKeyParts_(k), m = p.m + shift, y = p.y;
+  if (m > 12) { m -= 12; y++; } else if (m < 1) { m += 12; y--; }
+  return esValidYMD_(y, m, p.d) ? esKey_(y, m, p.d) : null;
+}
 
 function esIsDate_(v) { return Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime()); }
 function esKey_(y, m, d) { return y * 10000 + m * 100 + d; }
@@ -268,6 +353,35 @@ function esBankCode_(name, st) {
   return st.codes[up] ? up : '';
 }
 
+var ES_BANK_STOP = { 'bank': 1, 'banque': 1, 'the': 1, 'of': 1, 'egypt': 1, 's': 1, 'a': 1, 'e': 1, 'sae': 1, 'plc': 1, 'bsc': 1,
+  'بنك': 1, 'مصرف': 1, 'ش': 1, 'م': 1, 'ايجيبت': 1 };
+function esBankTokens_(name) {
+  return esNormText_(name).replace(/[\-\u2013\u2014.,()\/&]+/g, ' ').split(' ').map(function (w) {
+    return w.length > 3 && w.indexOf('ال') === 0 ? w.slice(2) : w;
+  }).filter(function (w) { return w && !ES_BANK_STOP[w]; });
+}
+/**
+ * A bank name that is not in the list exactly: the one bank whose name holds every word typed
+ * ("Abu Dhabi Islamic Bank" -> ADIB). Two or more banks fit, or none: '' (the line is blocked).
+ * Any name with cash / wallet / كاش / محفظه is a wallet (MIDG).
+ */
+function esBankGuess_(name) {
+  var n = esNormText_(name);
+  if (!n) return '';
+  if (/(^|\s)(cash|wallet)(\s|$)|كاش|محفظ/.test(n)) return 'MIDG';
+  var want = esBankTokens_(name);
+  if (!want.length) return '';
+  var hit = {};
+  ES_BANKS.forEach(function (b) {
+    [b[2], b[3]].forEach(function (full) {
+      var have = esBankTokens_(full);
+      if (want.every(function (w) { return have.indexOf(w) >= 0; })) hit[b[0]] = 1;
+    });
+  });
+  var codes = Object.keys(hit);
+  return codes.length === 1 ? codes[0] : '';
+}
+
 /**
  * lines: [{row, tid, from, to, done, dateError, manualDates, parsedDates, adjC, adjInvalid,
  *          adjReason, bankCode, bankName, account, accountIsNumber, holder, noBank}]
@@ -322,6 +436,7 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
   if (L.accountFixedFrom) W.push('Wallet number written as ' + L.accountFixedFrom + ' in the Sales file; using ' + L.account);
   else if (L.isWallet && L.account && !/^01\d{9}$/.test(L.account)) W.push('Wallet number should be 11 digits starting with 01');
   if (L.parsedDates) I.push('Dates read from "Days to settle"');
+  if (L.bankGuessed) W.push('Bank "' + L.bankName + '" read as ' + L.bankCode + '. Check it, then add the name in the Banks tab');
 
   var mids = {};
   list.forEach(function (r) { if (r.mid) mids[r.mid] = 1; });
@@ -329,7 +444,7 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
   if (Object.keys(mids).length > 1) W.push('TID appears under more than one MID');
 
   if (L.from && L.to && list.length) {
-    var paid = {}, paidOrder = [], exN = 0, exC = 0, swN = 0, swC = 0, sw = {}, dupN = 0, outN = 0, outC = 0, outD = {};
+    var paid = {}, paidOrder = [], exN = 0, exC = 0, tyN = 0, ty = {}, swN = 0, swC = 0, sw = {}, dupN = 0, outN = 0, outC = 0, outD = {};
     list.forEach(function (r) {
       var inside = r.dateKey && r.dateKey >= L.from && r.dateKey <= L.to;
       if (r.dupOf) { if (inside) dupN++; return; }
@@ -338,14 +453,15 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
           var g = r.paidLabel + (r.batch ? ' [' + r.batch + ']' : '');
           if (!paid[g]) { paid[g] = { n: 0, c: 0 }; paidOrder.push(g); }
           paid[g].n++; paid[g].c += r.amtC;
-        } else if (!/^approved/i.test(r.status)) {
-          exN++; exC += r.amtC;
+        } else if (!esCounts_(r)) {
+          if (esApproved_(r.status)) { tyN++; ty[r.type.toUpperCase()] = (ty[r.type.toUpperCase()] || 0) + 1; }
+          else { exN++; exC += r.amtC; }
         } else {
           res.cnt++; res.amtC += r.amtC; res.rowsToStamp.push(r.row); res.recs.push(r);
           if (r.dupRecs) r.dupRecs.forEach(function (d) { if (!d.paid) res.rowsToStamp.push(d.row); });
         }
       } else if (!r.paid) {
-        if (r.dateKey && r.dateKey <= ctx.todayKey && /^approved/i.test(r.status)) {
+        if (r.dateKey && r.dateKey <= ctx.todayKey && esCounts_(r)) {
           outN++; outC += r.amtC; outD[r.dateKey] = 1;
         }
         if (r.dateObj && r.dateKey && !r.dateVerified && !r.dateFixed) {
@@ -361,10 +477,22 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
       I.push('Already paid before: ' + paid[g].n + ' trx (' + esFmtC_(paid[g].c) + ') on ' + g);
     });
     if (exN) W.push(exN + ' non-approved trx skipped (' + esFmtC_(exC) + ')');
+    if (tyN) I.push(tyN + ' approved ' + Object.keys(ty).join(' / ') + ' not counted (only PAYMENT and REFUND carry money)');
     if (dupN) W.push(dupN + ' duplicate row(s) with the same TRX ID as another row: counted once');
     if (swN) W.push(swN + ' unpaid trx (' + esFmtC_(swC) + ') dated ' + Object.keys(sw).join(', ') +
       ' look like day/month swapped into these dates. Fix the date in RAW data, then check again');
     if (!res.cnt) I.push(paidOrder.length ? 'Everything in these dates is already paid' : 'No transactions for this TID in these dates');
+    if (!res.cnt && !paidOrder.length && L.parsedDates) {
+      // Sales often types the wrong month ("3,4,5 Novamber" for December): show the same days one month on and back
+      [1, -1].forEach(function (shift) {
+        var f = esShiftMonth_(L.from, shift), t = esShiftMonth_(L.to, shift);
+        if (!f || !t || t > ctx.todayKey) return;
+        var n = 0, c = 0;
+        list.forEach(function (r) { if (!r.paid && !r.dupOf && esCounts_(r) && r.dateKey >= f && r.dateKey <= t) { n++; c += r.amtC; } });
+        if (n) W.push('Nothing in ' + esKeyLabel_(L.from) + ' to ' + esKeyLabel_(L.to) + ', but ' + esKeyLabel_(f) + ' to ' + esKeyLabel_(t) +
+          ' has ' + n + ' unpaid trx (' + esFmtC_(c) + '). If Sales meant that month, fix the dates on the line');
+      });
+    }
     if (ctx.lastDataKey && L.to > ctx.lastDataKey) {
       W.push('RAW data ends on ' + esKeyLabel_(ctx.lastDataKey) + '. Import the missing days first');
     } else if (L.to === ctx.todayKey) {
@@ -384,6 +512,9 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
   if (siblingRows) I.push('Same TID also on line ' + siblingRows.join(', ') + ' (other dates)');
 
   res.finalC = res.amtC + (L.adjInvalid ? 0 : L.adjC);
+  if (L.salesAmtC !== null && L.salesAmtC !== undefined && L.from && L.to && list.length && L.salesAmtC !== res.finalC) {
+    W.push('Sales file says ' + esFmtC_(L.salesAmtC) + ', the tool counts ' + esFmtC_(res.finalC) + ' (difference ' + esFmtC_(res.finalC - L.salesAmtC) + ')');
+  }
   if (!B.length && res.finalC > 0 && !L.noBank) {
     if (!L.bankCode) B.push('Bank "' + L.bankName + '" has no code. Pick the code or add it in the Banks tab');
     if (!L.account) B.push('Account number missing');
@@ -470,17 +601,27 @@ function esImportCell_(v, order) {
  * Plans an import of a Kashier export grid (first row = header). Pure: no writes.
  * Cells are strings/numbers; a real date cell from an .xlsx file comes as {dateSerial: n}.
  */
+/** Kashier transactions export header -> RAW data header (both normalized). */
+var ES_IMPORT_ALIASES = {
+  'merchant id': 'mid', 'store name': 'storename', 'transaction id': 'trx id', 'terminal id': 'tid',
+  'bank terminal id': 'terminalid', 'settled amount': 'settlement amount', 'card number': 'card num',
+  'authorization id': 'auth id', 'payment method': 'captured method', 'captured amount': 'transaction amount'
+};
+
 function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
   var ihdr = all[0].map(esNormText_);
   var skip = { 'settleted': 1, 'settled': 1, 'settlement status': 1, 'batch id': 1, 'paid to': 1 };
-  var map = {}, unmatched = [];
+  var map = {}, unmatched = [], direct = {};
+  ihdr.forEach(function (h) { if (h && rhdr.indexOf(h) >= 0) direct[h] = 1; });
   ihdr.forEach(function (h, j) {
     if (!h) return;
     var k = rhdr.indexOf(h);
+    if (k < 0 && ES_IMPORT_ALIASES[h] && !direct[ES_IMPORT_ALIASES[h]]) k = rhdr.indexOf(ES_IMPORT_ALIASES[h]);
     if (k < 0) { unmatched.push(String(all[0][j]).trim()); return; }
     if (skip[h] || map[k] !== undefined) return;
     map[k] = j;
   });
+  var jStatus = ihdr.indexOf('status'), jType = ihdr.indexOf('type');
   var kTrx = rhdr.indexOf('trx id'), kDate = rhdr.indexOf('date'), kTid = rhdr.indexOf('tid'),
     kAmt = rhdr.indexOf('settlement amount'), kTime = rhdr.indexOf('time'), kAA = rhdr.indexOf('settleted');
   var miss = [];
@@ -491,11 +632,20 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
     return { fatal: 'These columns are missing in the file header: ' + miss.join(', ') +
       '.\nUse the Kashier export WITH its header row.' };
   }
-  var data = [];
+  var data = [], dropped = { n: 0, byKind: {} };
   for (var i = 1; i < all.length; i++) {
-    if (all[i].some(function (c) { return c !== '' && c !== null && c !== undefined; })) data.push({ r: all[i], line: i + 1 });
+    var rowI = all[i];
+    if (!rowI.some(function (c) { return c !== '' && c !== null && c !== undefined; })) continue;
+    var stI = jStatus >= 0 ? String(rowI[jStatus] === null || rowI[jStatus] === undefined ? '' : rowI[jStatus]).trim() : 'Approved';
+    var tyI = jType >= 0 ? String(rowI[jType] === null || rowI[jType] === undefined ? '' : rowI[jType]).trim().toUpperCase() : '';
+    if (!esApproved_(stI) || !esTypeOk_(tyI)) {
+      var kind = (tyI || 'NO TYPE') + ' ' + (stI || 'no status');
+      dropped.n++; dropped.byKind[kind] = (dropped.byKind[kind] || 0) + 1;
+      continue;
+    }
+    data.push({ r: rowI, line: i + 1 });
   }
-  if (!data.length) return { fatal: 'No transaction rows under the header.' };
+  if (!data.length) return { fatal: dropped.n ? 'No Approved PAYMENT or REFUND rows in the file (' + dropped.n + ' other rows left out).' : 'No transaction rows under the header.' };
   if (data.some(function (d) { return d.r.some(esIsDate_); })) {
     return { fatal: 'Google Sheets turned some cells into dates while pasting, so day and month may be swapped.\n\n' +
       '1) Delete everything in the Import tab\n2) Paste again with Ctrl+Shift+V (values only)' };
@@ -550,13 +700,15 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
       else vals[k] = esImportCell_(v, order);
     });
     if (kAA >= 0) vals[kAA] = '0';
-    rows.push({ trx: trx, dk: dk, tid: esNormTid_(d.r[map[kTid]]), values: vals });
+    rows.push({ trx: trx, dk: dk, tid: esNormTid_(d.r[map[kTid]]), values: vals,
+      tm: kTime >= 0 && typeof vals[kTime] === 'number' ? vals[kTime] : 0, seq: esTrxSeq_(trx) || 0 });
   });
+  rows.sort(function (a, b) { return (a.dk - b.dk) || (a.tm - b.tm) || (a.seq - b.seq); });
   if (errs.length) {
     return { fatal: errs.slice(0, 12).join('\n') + (errs.length > 12 ? '\n... and ' + (errs.length - 12) + ' more' : '') };
   }
-  return { rows: rows, order: order, ambiguous: ambiguous, dupInside: dupInside, unmatched: unmatched,
-    mappedCols: map, kDate: kDate, kTime: kTime, kAA: kAA };
+  return { rows: rows, order: order, ambiguous: ambiguous, dupInside: dupInside, unmatched: unmatched, dropped: dropped,
+    jStatus: jStatus, jType: jType, mappedCols: map, kDate: kDate, kTime: kTime, kAA: kAA };
 }
 
 /* ------------------------------------------------------------------ */
@@ -565,7 +717,8 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
 
 /** Column names (normalized header text) the tool reads from RAW data. */
 var ES_RAW_FIELDS = ['mid', 'storename', 'status', 'trx id', 'type', 'date', 'time', 'amount', 'card type',
-  'card num', 'auth id', 'settlement amount', 'settleted', 'settlement status', 'terminalid', 'tid'];
+  'card num', 'auth id', 'settlement amount', 'settleted', 'settlement status', 'terminalid', 'tid',
+  'currency', 'captured method', 'transaction amount', 'channel'];
 var ES_RAW_REQUIRED = ['mid', 'status', 'trx id', 'date', 'settlement amount', 'settleted', 'tid'];
 
 /** Header row (array of cell values) -> {name: 1-based column index}. Missing required names -> {missing}. */
@@ -617,10 +770,12 @@ function esRecsFromColumns_(cols, n, todayKey) {
     var r = {
       row: i + 2, tid: esNormTid_(tidV), mid: midV, status: String(val('status', i)).trim(), trx: trx,
       type: String(val('type', i)).trim(), dateKey: dk, dateObj: dObj, dateRaw: dv, time: val('time', i),
-      amount: isNaN(amt) ? null : amt, amtC: isNaN(a) ? 0 : Math.round(a * 100), amtBad: isNaN(a),
+      amount: isNaN(amt) ? null : amt, amtC: isNaN(a) ? 0 : esSignedC_(val('type', i), Math.round(a * 100)), amtBad: isNaN(a),
       paid: paid, paidLabel: plabel, paidKey: pkey, batch: '',
       store: String(val('storename', i)).trim(), cardType: String(val('card type', i)).trim(),
       card: String(val('card num', i)).trim(), auth: String(val('auth id', i)).trim(),
+      currency: String(val('currency', i)).trim(), method: String(val('captured method', i)).trim(),
+      trxAmount: val('transaction amount', i), channel: String(val('channel', i)).trim(),
       termId: String(val('terminalid', i)).trim(), stLabel: String(val('settlement status', i)).trim().toUpperCase()
     };
     recs.push(r);
@@ -668,6 +823,7 @@ function esTidIndex_(recs, todayKey) {
       else if (!t.lastPaidLabel) t.lastPaidLabel = r.paidLabel;
       return;
     }
+    if (!esCounts_(r)) return;
     t.unpaidN++; t.unpaidC += r.amtC;
     if (r.amtC < 0) { t.negN++; t.negC += r.amtC; }
     if (!r.dateKey || r.dateKey > todayKey) { t.badN++; t.badC += r.amtC; return; }
@@ -692,7 +848,7 @@ function esTidDays_(recs, tid) {
     d.n++; d.c += r.amtC;
     if (r.dateFixed) d.fixed++;
     if (r.paid) { d.paidN++; d.paidC += r.amtC; d.labels[r.paidLabel] = (d.labels[r.paidLabel] || 0) + 1; }
-    else if (!/^approved/i.test(r.status)) d.otherN++;
+    else if (!esCounts_(r)) d.otherN++;
     else { d.unpaidN++; d.unpaidC += r.amtC; }
   });
   return Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return a.dk - b.dk; });
@@ -852,8 +1008,29 @@ function esBankFileName_(prefix, batchId, payKey) {
 /** Bank file rows (without header) for paid lines: [holder, account, code, amount, tid]. */
 function esBankRows_(lines) {
   return lines.map(function (x) {
-    return ['', '', '', x.holder, String(x.account), x.bankCode, '', Math.round(x.finalC) / 100, '', x.tid, '', ''];
+    return ['', '', '', String(x.holder || '').replace(/\s+/g, ' ').trim(), String(x.account).replace(/[\s\u00A0]/g, ''), x.bankCode, '',
+      Math.round(x.finalC) / 100, '', x.tid, ''];
   });
+}
+
+/**
+ * Finance breakdown: money per MID. Finance books by MID, the bank pays by TID; both must give the same total.
+ * lines: [{finalC, mid (fallback, "A / B" allowed), trx: [{mid, amtC}]}]. A line's adjustment (finalC minus its
+ * transactions) goes to the MID that carries most of the line's money. Returns {rows: [{mid, c}], totalC}.
+ */
+function esMidTotals_(lines) {
+  var by = {}, order = [], total = 0;
+  var add = function (mid, c) { mid = mid || '(no MID)'; if (!(mid in by)) { by[mid] = 0; order.push(mid); } by[mid] += c; };
+  lines.forEach(function (L) {
+    var parts = {}, sum = 0, top = '', topC = -Infinity;
+    (L.trx || []).forEach(function (t) { var m = t.mid || String(L.mid || '').split(' / ')[0]; parts[m] = (parts[m] || 0) + t.amtC; sum += t.amtC; });
+    Object.keys(parts).forEach(function (m) { if (parts[m] > topC) { topC = parts[m]; top = m; } add(m, parts[m]); });
+    var rest = L.finalC - sum;
+    if (rest) add(top || String(L.mid || '').split(' / ')[0], rest);
+    total += L.finalC;
+  });
+  order.sort();
+  return { rows: order.map(function (m) { return { mid: m, c: by[m] }; }), totalC: total };
 }
 
 /** Payout Log adjustments already paid, per TID, to flag a repeated manual adjustment. */
@@ -894,8 +1071,22 @@ function esParseSalesGrid_(grid, bankSt, todayKey) {
       to: find(function (c) { return /^to$|^to date/.test(c); })
     };
   }
+  if (cols && idx.amount < 0) {
+    // an amount column without a header: the first unnamed column that holds numbers on most lines
+    for (var cj = 0; cj < 30 && idx.amount < 0; cj++) {
+      if (cols[cj]) continue;
+      var nums = 0, filled = 0;
+      for (var rr = hdrAt + 1; rr < grid.length; rr++) {
+        var cv = (grid[rr] || [])[cj];
+        if (cv === '' || cv === null || cv === undefined) continue;
+        filled++;
+        if (typeof cv === 'number' || !isNaN(esNum_(cv))) nums++;
+      }
+      if (filled >= 2 && nums / filled >= 0.8) { idx.amount = cj; idx.amountGuessed = true; }
+    }
+  }
   var used = {};
-  Object.keys(idx).forEach(function (k) { if (idx[k] >= 0) used[idx[k]] = 1; });
+  Object.keys(idx).forEach(function (k) { if (typeof idx[k] === 'number' && idx[k] >= 0) used[idx[k]] = 1; });
   var lines = [], start = hdrAt + 1;
   for (var r = start; r < grid.length; r++) {
     var v = grid[r] || [];
@@ -913,6 +1104,7 @@ function esParseSalesGrid_(grid, bankSt, todayKey) {
     L.adjC = 0; L.adjInvalid = false; L.adjReason = '';
     L.bankName = String(cell(idx.bank)).replace(/[\s\u00A0]+/g, ' ').trim();
     L.bankCode = esBankCode_(L.bankName, bankSt);
+    if (!L.bankCode && L.bankName) { L.bankCode = esBankGuess_(L.bankName); L.bankGuessed = !!L.bankCode; }
     var acc = cell(idx.acc);
     L.accountIsNumber = typeof acc === 'number';
     L.account = typeof acc === 'number' ? esNumToPlain_(acc) : String(acc).replace(/[\s\u00A0]/g, '');
@@ -974,7 +1166,7 @@ function esTodayKey_(now) {
 // == PURE END ==
 
 var api = {
-  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, BANK_HEADERS: ES_BANK_HEADERS,
+  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, IMPORT_ALIASES: ES_IMPORT_ALIASES, typeOk: esTypeOk_, approved: esApproved_, counts: esCounts_, signedC: esSignedC_, BANK_HEADERS: ES_BANK_HEADERS, BANK_YELLOW: ES_BANK_YELLOW, BANKS: ES_BANKS, SWIFT: ES_SWIFT, bankGuess: esBankGuess_, midTotals: esMidTotals_, shiftMonth: esShiftMonth_,
   RAW_FIELDS: ES_RAW_FIELDS, RAW_REQUIRED: ES_RAW_REQUIRED,
   isDate: esIsDate_, key: esKey_, keyParts: esKeyParts_, validYMD: esValidYMD_, serialToKey: esSerialToKey_,
   keyToSerial: esKeyToSerial_, addDays: esAddDays_, keyLabel: esKeyLabel_, payLabel: esPayLabel_, keyDMY: esKeyDMY_,
