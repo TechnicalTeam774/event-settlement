@@ -7,8 +7,9 @@ A browser tool for paying event vendors per terminal (TID) from a team Google Sh
 - **What it writes:** the payout date in the `Settleted` column (as text, `23-Nov 2026`), new rows from
   the Import page, and, only when asked, corrected dates from the Data check page. Every payout is also
   recorded in a separate Payout Log spreadsheet (tabs `Payouts`, `Transactions`, `Banks`, `Locks`).
-- **Who can use it:** anyone whose Google account can edit both spreadsheets. Access is controlled by
-  Google Sheets sharing, nothing else. No passwords, keys or data are stored in this repository.
+- **Who can use it:** people the FinOps portal lets open Event Settlement (portal Access list), whose Google account
+  can also edit both spreadsheets. There is no login of its own: it uses the portal session and the portal's Google
+  app for the Sheets permission. No passwords, keys or data are stored in this repository.
 
 ## Rules the tool enforces
 
@@ -37,15 +38,14 @@ A browser tool for paying event vendors per terminal (TID) from a team Google Sh
 | `<TID> BD.xlsx` | Breakdown for Sales / the merchant: no card number, auth ID or RRN |
 | `TID_<tid>_<from>_to_<to>.xlsx` | Breakdown for Operations: every column |
 
-## Database copy
+## Database
 
-The Google Sheets stay the source of truth. After every read of the Payout Log the tool keeps a snapshot in the browser
-(`es.payouts`, and `es.imports` for each import). The FinOps portal copies every `es.` key to its Supabase database
-(table `records`) and to the team sheet, so no extra table is needed.
+Settled payouts are not copied to the database: the sheets keep them (RAW data and the Payout Log are the archive).
+Only the unfinished Sales request (`es.batch`) is copied by the portal, like every tool's working data.
 
 ## Tests
 
-`node tests/engine.test.js` (rules, invented data) and `node tests/ui.test.js` (Playwright on `demo.html`).
+`node tests/engine.test.js` (rules, invented data) and `PORTAL_DIR=<clone of technicalteam774.github.io> node tests/ui.test.js` (Playwright on `demo.html`, served with the portal's kit files as on the live site).
 
 ## Pages
 
@@ -61,15 +61,11 @@ The Google Sheets stay the source of truth. After every read of the Payout Log t
 
 ## Setup
 
-The tool opens from a team link of the form
-`https://<host>/event-settlement/#c=<OAuth client ID>&s=<settlement sheet ID>&l=<payout log ID>&h=<domain>`.
-The values are kept in the browser (localStorage) and removed from the address bar.
+Served at `https://technicalteam774.github.io/event-settlement/` and opened from the portal (`/tools/`). It loads the
+suite's `kit.css` and `kit.js` from the site root (look, theme, portal session, back button). The two sheet links are
+pasted once (or come from a link `#s=<settlement sheet ID>&l=<payout log ID>`) and are kept in the browser.
 `demo.html` runs the same tool on invented data, with nothing sent to Google.
-
-The OAuth client is a Google Cloud "Web application" client with this site's origin as an authorized
-JavaScript origin, on an Internal consent screen, with the Google Sheets API enabled.
 
 ## Third-party files
 
 - `vendor/xlsx.full.min.js`: SheetJS Community Edition, Apache License 2.0 (`vendor/xlsx.LICENSE`).
-- `fonts/`: IBM Plex Sans, IBM Plex Sans Arabic and IBM Plex Mono, SIL Open Font License 1.1 (`fonts/OFL-LICENSE.txt`).

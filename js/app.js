@@ -141,7 +141,7 @@ function done() { var b = $('#busy'); if (b) b.hidden = true; }
 function readConfig() {
   var cfg = lsGet('es.cfg') || {};
   var p = new URLSearchParams(location.hash.slice(1)), got = false;
-  [['c', 'clientId'], ['s', 'sheetId'], ['l', 'logId'], ['h', 'hd']].forEach(function (x) {
+  [['s', 'sheetId'], ['l', 'logId']].forEach(function (x) {
     var v = p.get(x[0]);
     if (v) { cfg[x[1]] = v.trim(); got = true; }
   });
@@ -156,14 +156,20 @@ function readConfig() {
 }
 
 function boot() {
+  if (window.KFO && window.KFO.embedded) document.body.classList.add('embedded');
   S.demo = !!window.ES_DEMO || /[?&]demo=1\b/.test(location.search);
   var draft = lsGet(S.demo ? 'es.batch.demo' : 'es.batch');
   if (draft && draft.lines) { S.batch.lines = draft.lines; S.batch.source = draft.source || ''; }
   if (S.demo) { startDemo(); return; }
   S.cfg = readConfig();
-  if (!S.cfg.clientId || !S.cfg.sheetId || !S.cfg.logId) { renderConnect(); return; }
-  S.auth = new SH.GoogleAuth(S.cfg.clientId, S.cfg.hd);
-  renderSignIn();
+  S.auth = new SH.PortalAuth();
+  if (!S.cfg.sheetId || !S.cfg.logId) { renderConnect(); return; }
+  if (S.auth.validFor(60000)) startStore(); else renderSignIn();
+}
+function startStore() {
+  S.client = new SH.SheetsClient({ getToken: function () { return S.auth.token; } });
+  S.store = new SH.Store(S.client, S.cfg, function () { return S.auth.email || 'unknown'; });
+  loadAll();
 }
 
 function startDemo() {
@@ -182,9 +188,8 @@ function startDemo() {
 function renderConnect(msg) {
   var c = S.cfg || {};
   root.innerHTML = '<div class="center"><div class="card"><div class="ledgerline"></div><h1>Event Settlement</h1>' +
-    '<p>Open the tool from the team link, or paste the three values from it here.</p>' +
+    '<p>Paste the links of the two team sheets once. They are kept in this browser.</p>' +
     (msg ? '<div class="alert err">' + esc(msg) + '</div>' : '') +
-    '<label class="field"><span>Google client ID</span><input type="text" id="cf-c" value="' + esc(c.clientId || '') + '"></label><br>' +
     '<label class="field"><span>Event settlement sheet (link or ID)</span><input type="text" id="cf-s" value="' + esc(c.sheetId || '') + '"></label><br>' +
     '<label class="field"><span>Payout Log sheet (link or ID)</span><input type="text" id="cf-l" value="' + esc(c.logId || '') + '"></label><br>' +
     '<div class="row"><button class="btn primary" data-action="save-connect">Save</button><a class="btn" href="?demo=1">Try with demo data</a></div>' +
@@ -192,20 +197,17 @@ function renderConnect(msg) {
 }
 function idFrom(v) { var m = /\/d\/([A-Za-z0-9_-]{20,})/.exec(v || ''); return m ? m[1] : String(v || '').trim(); }
 
+/* No login here: the portal session says who you are. Google only needs one click per browser tab to open the sheets. */
 function renderSignIn(err) {
-  root.innerHTML = '<div class="center"><div class="card"><div class="ledgerline"></div><h1>Event Settlement</h1>' +
-    '<p>Sign in with your work Google account. You see the same sheets you can open in Google Sheets, nothing more.</p>' +
+  root.innerHTML = '<div class="center"><div class="card"><h1>Event Settlement</h1>' +
+    '<p>' + (S.auth.email ? 'Signed in to the portal as <b>' + esc(S.auth.email) + '</b>. ' : '') +
+    'Open the event sheets with the same account.</p>' +
     (err ? '<div class="alert err">' + esc(err) + '</div>' : '') +
-    '<button class="btn primary" data-action="signin">Sign in with Google</button> ' +
-    '<button class="btn link" data-action="signin-other">Use another account</button></div></div>';
+    '<div class="row" style="margin-top:14px"><button class="btn primary" data-action="signin">Open the sheets</button></div></div></div>';
 }
 
-function doSignIn(choose) {
-  S.auth.signIn(choose).then(function () {
-    S.client = new SH.SheetsClient({ getToken: function () { return S.auth.token; } });
-    S.store = new SH.Store(S.client, S.cfg, function () { return S.auth.email || 'unknown'; });
-    loadAll();
-  }, function (e) { renderSignIn(e.message); });
+function doSignIn() {
+  S.auth.signIn().then(startStore, function (e) { renderSignIn(e.message); });
 }
 
 function loadAll(keepView) {
@@ -228,7 +230,7 @@ function loadAll(keepView) {
     })
     .catch(function (e) {
       done();
-      if (e.status === 401) { renderSignIn(e.message); return; }
+      if (e.status === 401) { S.auth.signOut(); try { sessionStorage.removeItem(SH.PORTAL_TOK); } catch (x) { /* ignore */ } renderSignIn('Google access ended. Open the sheets again.'); return; }
       if (!S.raw) {
         root.innerHTML = '<div class="center"><div class="card"><h1>Could not open the data</h1><div class="alert err">' + esc(e.message) +
           '</div><div class="row"><button class="btn primary" data-action="retry">Try again</button>' +
@@ -244,41 +246,15 @@ function setData(raw, log) {
   raw.recs.forEach(function (r) { S.byRow[r.row] = r; });
   S.issues = null;
   if (S.batch.lines.length) recomputeBatch();
-  mirrorPayouts();
-}
-
-/*
- * Copy for the database. The Payout Log sheet stays the source of truth; this snapshot is kept in the browser
- * under "es.payouts", and the FinOps portal copies every "es." key to Supabase (table records) and to the team sheet.
- */
-function mirrorPayouts() {
-  if (S.demo || !S.log || !S.log.payouts) return;
-  var rows = S.log.payouts.slice(-3000).map(function (p) {
-    return { batch: p.batch, payDate: E.keyISO(p.payKey), line: p.line, brand: p.brand, tid: p.tid, mid: p.mid, from: E.keyISO(p.from), to: E.keyISO(p.to),
-      trx: p.cnt, amount: p.amtC / 100, adjustment: p.adjC / 100, adjReason: p.adjReason || '', paid: p.finalC / 100, holder: p.holder, account: p.account,
-      bankName: p.bankName, bankCode: p.bankCode, status: p.status, by: p.by, at: String(p.at || ''), source: p.source || '', undoReason: p.rreason || '' };
-  });
-  var old = lsGet('es.payouts');
-  if (!old || old.n !== rows.length || JSON.stringify(old.rows) !== JSON.stringify(rows)) {
-    lsSet('es.payouts', { v: 1, n: rows.length, copiedAt: new Date().toISOString(), rows: rows });
-  }
-}
-function mirrorImport(entry) {
-  if (S.demo) return;
-  var log = lsGet('es.imports');
-  log = log && Array.isArray(log.rows) ? log : { v: 1, rows: [] };
-  log.rows.push(entry);
-  log.rows = log.rows.slice(-300);
-  lsSet('es.imports', log);
 }
 
 /** Writes need a Google session with time left; returns false after asking the user to sign in again. */
 function sessionOk() {
   if (S.demo || S.auth.validFor(5 * 60 * 1000)) return true;
-  modal({ title: 'Sign in again', html: '<p>Your Google session is about to end. Sign in again, then repeat the action.</p>', ok: 'Sign in' })
+  modal({ title: 'Renew Google access', html: '<p>Google access to the sheets is about to end (it lasts one hour). Renew it, then repeat the action.</p>', ok: 'Renew' })
     .then(function (yes) {
       if (!yes) return;
-      S.auth.signIn(false).then(function () { toast('Signed in again. Repeat the action.'); }, function (e) { toast(e.message, true); });
+      S.auth.signIn().then(function () { toast('Google access renewed. Repeat the action.'); }, function (e) { toast(e.message, true); });
     });
   return false;
 }
@@ -292,16 +268,18 @@ function renderApp() {
   root.innerHTML = '<div class="app">' +
     (S.demo ? '<div class="banner">Demo data: nothing here is real and nothing is saved to Google Sheets. ' +
       '<a href="./">Open the real tool</a></div>' : '') +
-    '<header class="top"><div class="name">Event Settlement</div><div class="data">' +
+    '<header class="top"><div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+    '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18M8 15h3"/></svg></div>' +
+    '<div class="name">Event Settlement<small>Per-TID vendor payouts</small></div><div class="data">' +
     '<span>RAW data <b>' + S.raw.recs.length.toLocaleString('en-US') + '</b> transactions</span>' +
     '<span>Last day <b>' + esc(E.keyLabel(S.raw.lastDataKey)) + '</b></span>' +
     '<span>Read at <b>' + time + '</b></span>' +
-    '<button data-action="reload" title="Read the sheets again">Reload</button></div>' +
-    '<div class="who"><span>' + esc(S.auth.email || '') + '</span><button data-action="theme" type="button">Dark</button></div></header>' +
+    '<button class="btn" data-action="reload" title="Read the sheets again" style="min-height:32px;padding:5px 11px;font-size:12px">Reload</button></div>' +
+    '<div class="who"><span class="email">' + esc(S.auth.email || '') + '</span><div class="k-row" id="toggles"></div></div></header>' +
     '<div class="body"><nav class="rail" aria-label="Views">' + railLinks() + '</nav>' +
     '<main id="main" tabindex="-1"></main></div></div>';
   renderView();
-  if (window.ESTheme) window.ESTheme.apply();
+  if (window.KFO && window.KFO.mountToggles) window.KFO.mountToggles('#toggles', { lang: false });
 }
 
 function railLinks() {
@@ -598,7 +576,10 @@ function runSettle(lines, expected, payKey, source) {
 /*  Sales request (batch)                                               */
 /* ------------------------------------------------------------------ */
 function saveDraft() {
-  lsSet(S.demo ? 'es.batch.demo' : 'es.batch', { source: S.batch.source, lines: S.batch.lines });
+  // settled lines are not kept in the browser copy (the portal copies it to the database): the Payout Log has them
+  var open = S.batch.lines.filter(function (l) { return !l.done; });
+  if (!open.length) lsDel(S.demo ? 'es.batch.demo' : 'es.batch');
+  else lsSet(S.demo ? 'es.batch.demo' : 'es.batch', { source: S.batch.source, lines: open });
 }
 function activeLines() { return S.batch.lines.filter(function (l) { return !l.removed; }); }
 function recomputeBatch() {
@@ -930,9 +911,6 @@ function importGo() {
     return S.store.loadRaw(busyStep).then(function (raw) {
       setData(raw, S.log);
       done();
-      mirrorImport({ at: new Date().toISOString(), by: S.auth.email || '', file: S.imp.name, added: out.added || 0, skipped: out.skipped || 0,
-        firstRow: out.start || null, lastRow: out.end || null, left: p.dropped ? p.dropped.n : 0,
-        from: E.keyISO(p.rows.length ? p.rows[0].dk : 0), to: E.keyISO(p.rows.length ? p.rows[p.rows.length - 1].dk : 0) });
       S.imp.plan = null;
       S.imp.result = out.added ? 'Added ' + plural(out.added, 'transaction') + ' to RAW data (rows ' + out.start + ' to ' + out.end + ').' +
         (out.skipped ? ' ' + out.skipped + ' were already there.' : '') : 'Nothing added: all of them are already in RAW data.';
@@ -997,8 +975,7 @@ function fixDates() {
 /* ------------------------------------------------------------------ */
 function teamLink() {
   var c = S.cfg;
-  return location.origin + location.pathname + '#c=' + encodeURIComponent(c.clientId || '') + '&s=' + encodeURIComponent(c.sheetId) +
-    '&l=' + encodeURIComponent(c.logId) + (c.hd ? '&h=' + encodeURIComponent(c.hd) : '');
+  return location.origin + location.pathname + '#s=' + encodeURIComponent(c.sheetId) + '&l=' + encodeURIComponent(c.logId);
 }
 function viewSettings() {
   var c = S.cfg;
@@ -1006,8 +983,8 @@ function viewSettings() {
   h += '<div class="panel"><h2>Sheets</h2><p><a target="_blank" rel="noopener" href="' + esc(sheetUrl(c.sheetId)) + '">' + esc(S.raw.title || 'Event settlement') + '</a>: tab "' + esc(c.rawTab) +
     '". The tool writes only the Settleted column there (plus new rows from Import and corrected dates from Data check).</p>' +
     '<p><a target="_blank" rel="noopener" href="' + esc(sheetUrl(c.logId)) + '">Payout Log</a>: tabs Payouts, Transactions, Banks, Locks.</p>' +
-    (S.demo ? '' : '<p class="small muted">Signed in as ' + esc(S.auth.email) + '. Teammates need edit access to both sheets.</p>' +
-      '<div class="row"><button class="btn" data-action="copy-link">Copy the team link</button><button class="btn" data-action="signout">Sign out</button>' +
+    (S.demo ? '' : '<p class="small muted">Signed in to the portal as ' + esc(S.auth.email) + '. Teammates need edit access to both sheets.</p>' +
+      '<div class="row"><button class="btn" data-action="copy-link">Copy the sheet link for a teammate</button>' +
       '<button class="btn link" data-action="goto-settings-reset">Change sheet links</button></div>') + '</div>';
   h += '<div class="panel"><h2>Bank codes</h2><p class="sub">Bank names as Sales writes them, and the code used in the bank file. Add new ones in the Banks tab of the Payout Log, or when a Sales line is blocked.</p>' +
     '<div class="tablewrap" style="max-height:340px"><table class="t"><thead><tr><th>Bank name</th><th>Code</th></tr></thead><tbody>' +
@@ -1308,18 +1285,16 @@ root.addEventListener('click', function (e) {
   var a = el.getAttribute('data-action');
   if (el.tagName === 'A' && a) e.preventDefault();
   switch (a) {
-    case 'signin': doSignIn(false); break;
-    case 'signin-other': doSignIn(true); break;
+    case 'signin': doSignIn(); break;
     case 'retry': loadAll(); break;
     case 'save-connect':
       S.cfg = S.cfg || {};
-      S.cfg.clientId = $('#cf-c').value.trim(); S.cfg.sheetId = idFrom($('#cf-s').value); S.cfg.logId = idFrom($('#cf-l').value);
-      if (!S.cfg.clientId || !S.cfg.sheetId || !S.cfg.logId) { renderConnect('Fill all three.'); break; }
-      lsSet('es.cfg', { clientId: S.cfg.clientId, sheetId: S.cfg.sheetId, logId: S.cfg.logId, hd: S.cfg.hd || '' });
+      S.cfg.sheetId = idFrom($('#cf-s').value); S.cfg.logId = idFrom($('#cf-l').value);
+      if (!S.cfg.sheetId || !S.cfg.logId) { renderConnect('Fill both sheets.'); break; }
+      lsSet('es.cfg', { sheetId: S.cfg.sheetId, logId: S.cfg.logId });
       boot(); break;
     case 'goto-settings-reset': lsDel('es.cfg'); S.cfg = readConfig(); renderConnect(); break;
     case 'reload': loadAll(true); break;
-    case 'signout': S.auth.signOut(); renderSignIn(); break;
     case 'go': go(el.getAttribute('data-view')); break;
     case 'tid-clear': S.tid = freshTid(''); renderView(); break;
     case 'open-tid': {

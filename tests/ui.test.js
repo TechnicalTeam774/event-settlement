@@ -5,10 +5,14 @@ var assert = require('assert'), http = require('http'), fs = require('fs'), path
 var { chromium } = require('playwright');
 var X = require('../vendor/xlsx.full.min.js');
 var ROOT = path.join(__dirname, '..');
+// the live layout: this repo at /event-settlement/, the portal repo (kit.css, kit.js, fonts) at the site root
+var PORTAL = process.env.PORTAL_DIR || path.join(ROOT, '..', 'technicalteam774.github.io');
+if (!fs.existsSync(path.join(PORTAL, 'kit.js'))) { console.error('Set PORTAL_DIR to a clone of technicalteam774.github.io'); process.exit(1); }
 var TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2' };
 var server = http.createServer(function (req, res) {
-  var f = path.join(ROOT, decodeURIComponent(req.url.split('?')[0]));
-  if (f.indexOf(ROOT) !== 0 || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); res.end(); return; }
+  var u = decodeURIComponent(req.url.split('?')[0]), base = u.indexOf('/event-settlement/') === 0 ? ROOT : PORTAL;
+  var f = path.join(base, base === ROOT ? u.slice('/event-settlement'.length) : u);
+  if (f.indexOf(base) !== 0 || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream' });
   fs.createReadStream(f).pipe(res);
 });
@@ -20,7 +24,7 @@ function sheet(file) {
 }
 
 server.listen(0, async function () {
-  var url = 'http://localhost:' + server.address().port + '/demo.html', dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-ui-'));
+  var url = 'http://localhost:' + server.address().port + '/event-settlement/demo.html', dir = fs.mkdtempSync(path.join(os.tmpdir(), 'es-ui-'));
   var browser = await chromium.launch(), errors = [];
   try {
     var ctx = await browser.newContext({ viewport: { width: 1360, height: 900 }, acceptDownloads: true });
@@ -41,12 +45,14 @@ server.listen(0, async function () {
 
     await pg.goto(url);
     await pg.waitForSelector('.rail a');
-    var before = await pg.evaluate(function () { return document.documentElement.getAttribute('data-theme'); });
-    await pg.click('[data-action="theme"]');
-    var after = await pg.evaluate(function () { return [document.documentElement.getAttribute('data-theme'), JSON.parse(localStorage.getItem('kfo.ui')).theme]; });
-    assert.notStrictEqual(before, after[0]); assert.strictEqual(after[0], after[1]);
-    var bg = await pg.evaluate(function () { return getComputedStyle(document.body).backgroundColor; });
-    ok('theme toggle switches ' + before + ' -> ' + after[0] + ' and is shared with the portal key (body ' + bg + ')');
+    var look = function () { return pg.evaluate(function () { return [document.documentElement.getAttribute('data-k-theme'), getComputedStyle(document.body).backgroundColor, getComputedStyle(document.body).fontFamily]; }); };
+    var l1 = await look();
+    assert.ok(/Plex/.test(l1[2]), 'kit font');
+    for (var i = 0; i < 3 && (await look())[0] !== 'dark'; i++) await pg.click('#toggles [data-kfo="theme"]');
+    var l2 = await look();
+    assert.strictEqual(l2[0], 'dark'); assert.strictEqual(l2[1], 'rgb(13, 21, 18)');
+    assert.strictEqual(JSON.parse(await pg.evaluate(function () { return localStorage.getItem('kfo.ui'); })).theme, 'dark');
+    ok('kit.css look and the portal theme toggle (light ' + l1[1] + ', dark ' + l2[1] + ')');
 
     await pg.click('tr.click');
     var sales = await save(function () { return pg.click('[data-action="tid-breakdown"][data-mode="sales"]'); });
@@ -89,7 +95,9 @@ server.listen(0, async function () {
     assert.ok(raw.indexOf('FFFFFF00') > 0, 'yellow columns');
     ok('Settle: bank file (11 columns, yellow) ' + (bankC / 100) + ' = Finance breakdown ' + (finC / 100) + ' over ' + finRows.length + ' MIDs = screen total');
     assert.strictEqual(await pg.evaluate(function () { return localStorage.getItem('es.draft'); }), null);
-    ok('the draft reminder is cleared after Settle');
+    var kept = await pg.evaluate(function () { return localStorage.getItem('es.batch.demo'); });
+    assert.ok(kept === null || JSON.parse(kept).lines.every(function (l) { return !l.done; }), 'settled lines are not kept in the browser copy');
+    ok('the draft reminder is cleared after Settle, and settled lines are not kept for the database copy');
 
     await pg.click('[data-action="go"][data-view="payouts"]');
     await pg.click('[data-action="payout-open"]');
@@ -105,6 +113,29 @@ server.listen(0, async function () {
       assert.ok(w <= 412, v + ' is ' + w + 'px wide on a phone');
     }
     ok('no sideways scroll at 412 px (phone)');
+    // the real page: portal session only, no login of its own
+    var real = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+    var rp = await real.newPage();
+    await rp.route('https://accounts.google.com/**', function (r) { return r.fulfill({ status: 200, contentType: 'text/javascript', body: '' }); });
+    await rp.goto(url.replace('demo.html', 'index.html'));
+    await rp.waitForURL(/\/tools\/\?next=/, { timeout: 5000 });
+    ok('without a portal session the page sends you to the portal sign-in');
+    var sess = { v: 2, email: 'editor@example.com', exp: Date.now() + 3600e3, role: 'Editor', tools: ['event-settlement'] };
+    await rp.evaluate(function (s) { localStorage.setItem('kfo.session', JSON.stringify(s)); localStorage.setItem('es.cfg', JSON.stringify({ sheetId: 'S1', logId: 'L1' })); }, sess);
+    await rp.goto(url.replace('demo.html', 'index.html'));
+    await rp.waitForSelector('[data-action="signin"]');
+    var card = await rp.textContent('.card');
+    assert.ok(/editor@example\.com/.test(card) && !/Sign in with Google|client ID/i.test(card));
+    ok('with a portal session there is no login screen: one "Open the sheets" button for ' + sess.email);
+    var seen = null;
+    await rp.route('https://sheets.googleapis.com/**', function (r) { seen = r.request().headers().authorization; return r.fulfill({ status: 403, contentType: 'application/json', body: '{"error":{"code":403,"message":"no access"}}' }); });
+    await rp.evaluate(function () { sessionStorage.setItem('kfo.portal.tok', JSON.stringify({ token: 'portal-token', exp: Date.now() + 3600e3, scope: 'https://www.googleapis.com/auth/spreadsheets openid email profile' })); });
+    await rp.goto(url.replace('demo.html', 'index.html'));
+    for (var k = 0; k < 50 && !seen; k++) await rp.waitForTimeout(100);
+    assert.strictEqual(seen, 'Bearer portal-token');
+    ok('with the portal\'s Google token in the tab it opens the sheets straight away (no click)');
+    await real.close();
+
     assert.deepStrictEqual(errors, []);
     ok('no page errors');
     console.log(n + ' browser checks passed');
