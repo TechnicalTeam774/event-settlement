@@ -244,6 +244,32 @@ function setData(raw, log) {
   raw.recs.forEach(function (r) { S.byRow[r.row] = r; });
   S.issues = null;
   if (S.batch.lines.length) recomputeBatch();
+  mirrorPayouts();
+}
+
+/*
+ * Copy for the database. The Payout Log sheet stays the source of truth; this snapshot is kept in the browser
+ * under "es.payouts", and the FinOps portal copies every "es." key to Supabase (table records) and to the team sheet.
+ */
+function mirrorPayouts() {
+  if (S.demo || !S.log || !S.log.payouts) return;
+  var rows = S.log.payouts.slice(-3000).map(function (p) {
+    return { batch: p.batch, payDate: E.keyISO(p.payKey), line: p.line, brand: p.brand, tid: p.tid, mid: p.mid, from: E.keyISO(p.from), to: E.keyISO(p.to),
+      trx: p.cnt, amount: p.amtC / 100, adjustment: p.adjC / 100, adjReason: p.adjReason || '', paid: p.finalC / 100, holder: p.holder, account: p.account,
+      bankName: p.bankName, bankCode: p.bankCode, status: p.status, by: p.by, at: String(p.at || ''), source: p.source || '', undoReason: p.rreason || '' };
+  });
+  var old = lsGet('es.payouts');
+  if (!old || old.n !== rows.length || JSON.stringify(old.rows) !== JSON.stringify(rows)) {
+    lsSet('es.payouts', { v: 1, n: rows.length, copiedAt: new Date().toISOString(), rows: rows });
+  }
+}
+function mirrorImport(entry) {
+  if (S.demo) return;
+  var log = lsGet('es.imports');
+  log = log && Array.isArray(log.rows) ? log : { v: 1, rows: [] };
+  log.rows.push(entry);
+  log.rows = log.rows.slice(-300);
+  lsSet('es.imports', log);
 }
 
 /** Writes need a Google session with time left; returns false after asking the user to sign in again. */
@@ -271,10 +297,11 @@ function renderApp() {
     '<span>Last day <b>' + esc(E.keyLabel(S.raw.lastDataKey)) + '</b></span>' +
     '<span>Read at <b>' + time + '</b></span>' +
     '<button data-action="reload" title="Read the sheets again">Reload</button></div>' +
-    '<div class="who"><span>' + esc(S.auth.email || '') + '</span></div></header>' +
+    '<div class="who"><span>' + esc(S.auth.email || '') + '</span><button data-action="theme" type="button">Dark</button></div></header>' +
     '<div class="body"><nav class="rail" aria-label="Views">' + railLinks() + '</nav>' +
     '<main id="main" tabindex="-1"></main></div></div>';
   renderView();
+  if (window.ESTheme) window.ESTheme.apply();
 }
 
 function railLinks() {
@@ -282,7 +309,7 @@ function railLinks() {
   Object.keys(S.idx).forEach(function (k) { if (S.idx[k].unpaidN) unpaidTids++; });
   if (!S.issues) S.issues = E.issues(S.raw.recs, S.today);
   var open = S.batch.lines.filter(function (l) { return !l.done && !l.removed; }).length;
-  var counts = { unpaid: unpaidTids, check: S.issues.length, batch: open || '' };
+  var counts = { unpaid: unpaidTids, check: S.issues.length, batch: open ? (lsGet('es.draft') ? open + ' · draft' : open) : '' };
   return VIEWS.map(function (v, i) {
     return (i === 6 ? '<hr>' : '') + '<a href="#" data-action="go" data-view="' + v[0] + '"' + (S.view === v[0] ? ' aria-current="page"' : '') + '>' +
       '<span>' + esc(v[1]) + '</span>' + (counts[v[0]] ? '<span class="count">' + counts[v[0]] + '</span>' : '') + '</a>';
@@ -436,7 +463,8 @@ function tidCalcHtml() {
     '<p class="small muted" style="margin:8px 0 0">Leave all four empty to mark the money paid without a bank file (for example, paid another way).</p></details>' +
     '<div class="row" style="margin-top:16px"><button class="btn primary" data-action="tid-pay"' + (ready ? '' : ' disabled') + '>Mark paid</button>' +
     '<button class="btn" data-action="tid-to-batch"' + (ready && !L.noBank ? '' : ' disabled') + ' title="Needs bank details">Add to Sales request</button>' +
-    '<button class="btn" data-action="tid-breakdown">Download breakdown</button></div>';
+    '<span class="grow"></span><button class="btn" data-action="tid-breakdown" data-mode="sales" title="For the merchant: no card number, auth ID or RRN">Breakdown for Sales</button>' +
+    '<button class="btn" data-action="tid-breakdown" data-mode="ops" title="Everything, for Operations">Breakdown for Operations</button></div>';
   return h;
 }
 
@@ -463,7 +491,7 @@ function tidTrxList() {
 function trxStatus(r) {
   if (r.dupOf) return '<span class="small muted">Duplicate of row ' + r.dupOf + ', not counted</span>';
   if (r.paid) return '<span class="stamp sm">' + esc(r.paidLabel) + '</span>';
-  if (!/^approved/i.test(r.status)) return '<span class="small muted">' + esc(r.status || 'No status') + '</span>';
+  if (!E.counts(r)) return '<span class="small muted">' + esc((E.approved(r.status) ? r.type : r.status) || 'No status') + ', not counted</span>';
   return '<span class="chip WARN">Unpaid</span>';
 }
 function dateCell(r) {
@@ -593,7 +621,7 @@ function loadSalesGrid(grid, source) {
 function viewBatch() {
   var b = S.batch, lines = activeLines();
   var h = head('Sales request', 'Open the Sales file: every line is checked against RAW data for its exact dates. ' +
-    'Mark paid writes the payout date for the ready lines and downloads the bank file.',
+    'Download files gives the bank file and the Finance breakdown (per MID) without marking anything. Settle writes the payout date on the ready lines, then downloads both again with the batch number.',
     lines.length ? '<label class="btn">Open another file<input type="file" accept=".xlsx,.xls,.csv" data-action="sales-file" hidden></label>' +
       '<button class="btn danger" data-action="batch-clear">Clear</button>' : '');
   if (b.alert) h += '<div class="alert ' + b.alert.kind + '">' + b.alert.html + '</div>';
@@ -620,8 +648,12 @@ function viewBatch() {
     (s.DONE ? '<div class="fig paid"><div class="v">' + s.DONE + '</div><div class="l">Already paid here</div></div>' : '') +
     '</div>' +
     dateField('Payout date', 'batch.payKey', b.payKey) +
-    '<button class="btn primary" data-action="batch-pay"' + (s.payN ? '' : ' disabled') + '>Mark paid and download bank file</button>' +
-    '<button class="btn" data-action="batch-breakdown">Download breakdown</button></div>' +
+    '<button class="btn" data-action="batch-draft"' + (s.payN ? '' : ' disabled') + ' title="Bank file and Finance breakdown for the ready lines. Nothing is marked paid.">Download files (not settled)</button>' +
+    '<button class="btn primary" data-action="batch-pay"' + (s.payN ? '' : ' disabled') + '>Settle: mark paid</button></div>' +
+    '<div class="row" style="margin-top:8px"><button class="btn" data-action="batch-breakdown" data-mode="sales">Breakdown for Sales</button>' +
+    '<button class="btn" data-action="batch-breakdown" data-mode="ops">Breakdown for Operations</button></div>' +
+    (lsGet('es.draft') ? '<div class="alert info" style="margin:10px 0 0">Draft files downloaded ' + esc(lsGet('es.draft').at) + ' (' + esc(lsGet('es.draft').total) +
+      ' EGP). <b>Nothing is marked paid yet.</b> Press <b>Settle</b> once the bank transfer is sent, so these days are never paid twice.</div>' : '') +
     '<p class="small muted" style="margin:8px 0 0">Source: ' + esc(b.source || 'pasted lines') + '. Blocked and zero lines are not paid. ' +
     (maxTo && b.payKey < maxTo ? '<b class="neg">The payout date is before ' + esc(E.keyLabel(maxTo)) + ', the last requested day.</b>' : '') + '</p></div>';
 
@@ -637,7 +669,7 @@ function batchRow(r, i) {
   var L = r.line, idx = S.batch.lines.indexOf(L);
   var vendor = '<div dir="auto"><b>' + esc(L.brand || '-') + '</b></div><div class="id">' + esc(L.tid) + '</div>' +
     (L.holder ? '<div class="small muted" dir="auto">' + esc(L.holder) + '</div>' : '');
-  var bankName = L.bankName && E.normText(L.bankName) !== E.normText(L.bankCode) ? '<span class="small muted" dir="auto"> ' + esc(L.bankName) + '</span>' : '';
+  var bankName = L.bankName && E.normText(L.bankName) !== E.normText(L.bankCode) ? ' <span class="small muted" dir="auto">' + esc(L.bankName) + '</span>' : '';
   if (r.status === 'DONE') {
     return '<tr class="paid"><td class="muted">' + L.row + '</td><td>' + vendor + '</td>' +
       '<td class="nowrap">' + esc(E.keyLabel(L.from)) + '<br>' + esc(E.keyLabel(L.to)) + '</td>' +
@@ -672,13 +704,13 @@ function batchPay() {
   if (!sessionOk()) return;
   var notPaid = res.filter(function (r) { return !E.eligible(r) && r.status !== 'DONE'; });
   modal({
-    title: 'Mark ' + plural(elig.length, 'line') + ' paid?',
+    title: 'Settle ' + plural(elig.length, 'line') + '?',
     html: '<dl><dt>Lines</dt><dd>' + elig.length + (s.WARN ? ' (' + s.WARN + ' with a note)' : '') + '</dd>' +
       '<dt>Transactions</dt><dd>' + s.trx + '</dd><dt>Total</dt><dd>' + E.fmtC(s.payC) + ' EGP</dd>' +
       '<dt>Payout date</dt><dd><span class="stamp sm">' + esc(E.payLabel(b.payKey)) + '</span></dd></dl>' +
       (notPaid.length ? '<p class="small">Not paid now: ' + notPaid.map(function (r) { return esc((r.line.brand || r.line.tid) + ' (' + (STATUS_TEXT[r.status] || r.status) + ')'); }).join(', ') + '.</p>' : '') +
-      '<p class="small muted">Then the bank file downloads. If a transfer comes back, undo it from Payouts.</p>',
-    ok: 'Mark paid'
+      '<p class="small muted">The payout date is written on every transaction of these lines, then the bank file and the Finance breakdown download. If a transfer comes back, undo it from Payouts.</p>',
+    ok: 'Settle'
   }).then(function (yes) {
     if (!yes) return;
     runSettle(activeLines(), res, b.payKey, b.source || 'Pasted Sales lines').then(function (out) {
@@ -688,9 +720,11 @@ function batchPay() {
       });
       saveDraft();
       recomputeBatch();
-      downloadBankFile(out.paid.map(bankLineOf), out.batchId, out.payKey);
-      S.batch.alert = { kind: 'ok', html: 'Paid ' + esc(out.batchId) + ': ' + plural(out.paid.length, 'line') + ', ' + plural(out.trx, 'transaction') + ', ' +
-        E.fmtC(out.total) + ' EGP. The bank file was downloaded. <button class="btn link" data-action="bank-again" data-batch="' + esc(out.batchId) + '">Download it again</button>' };
+      lsDel('es.draft');
+      var tie = downloadBankFile(out.paid.map(bankLineOf), out.batchId, out.payKey, out.paid);
+      S.batch.alert = { kind: tie.ok ? 'ok' : 'err', html: 'Paid ' + esc(out.batchId) + ': ' + plural(out.paid.length, 'line') + ', ' + plural(out.trx, 'transaction') + ', ' +
+        E.fmtC(out.total) + ' EGP. ' + tie.html + ' <button class="btn link" data-action="bank-again" data-batch="' + esc(out.batchId) + '">Bank file again</button>' +
+        '<button class="btn link" data-action="payout-finance" data-batch="' + esc(out.batchId) + '">Finance breakdown again</button>' };
       refreshRail();
       renderView();
     });
@@ -793,7 +827,8 @@ function viewPayouts() {
 function payoutDetail(b) {
   var picked = S.payouts.picked;
   var h = '<div class="row" style="margin:6px 0 10px"><button class="btn" data-action="bank-again" data-batch="' + esc(b.id) + '">Download bank file</button>' +
-    '<button class="btn" data-action="payout-breakdown" data-batch="' + esc(b.id) + '">Download breakdown</button>' +
+    '<button class="btn" data-action="payout-finance" data-batch="' + esc(b.id) + '">Finance breakdown</button>' +
+    '<button class="btn" data-action="payout-breakdown" data-batch="' + esc(b.id) + '">Breakdown for Operations</button>' +
     '<span class="grow"></span><button class="btn danger" data-action="payout-undo" data-batch="' + esc(b.id) + '">Undo selected lines</button></div>' +
     '<table class="t"><thead><tr><th><input type="checkbox" data-action="pick-all" data-batch="' + esc(b.id) + '" aria-label="Select all lines"></th><th>#</th><th>Brand</th><th>TID</th><th>Dates</th>' +
     '<th>Bank</th><th>Account</th><th class="num">Trx</th><th class="num">Paid</th><th>Status</th></tr></thead><tbody>';
@@ -853,8 +888,8 @@ function payoutUndo(batchId) {
 /* ------------------------------------------------------------------ */
 function viewImport() {
   var im = S.imp;
-  var h = head('Import', 'Add the Kashier transactions export to RAW data. Dates are read the right way (day/month), ' +
-    'transactions already in the sheet are skipped, and new rows start unpaid ("0").');
+  var h = head('Import', 'Add the Kashier transactions export to RAW data as it comes from the portal. Only the RAW data columns are kept, ' +
+    'only Approved PAYMENT and REFUND rows are added (no VOID, REVERSAL or Rejected), oldest first. Transactions already in the sheet are skipped, and new rows start unpaid ("0").');
   if (im.result) h += '<div class="alert ok">' + im.result + '</div>';
   h += '<div class="panel"><div class="drop"><p><b>Open the Kashier export</b> (.xlsx or .csv, with its header row)</p>' +
     '<label class="btn primary">Choose file<input type="file" accept=".xlsx,.xls,.csv" data-action="import-file" hidden></label></div>';
@@ -865,12 +900,21 @@ function viewImport() {
     var fresh = p.rows.filter(function (x) { return !have[x.trx]; });
     var minK = 0, maxK = 0, tids = {};
     fresh.forEach(function (x) { if (!minK || x.dk < minK) minK = x.dk; if (x.dk > maxK) maxK = x.dk; tids[x.tid] = 1; });
-    h += '<h2 style="margin-top:16px">' + esc(im.name) + '</h2><dl class="small" style="display:grid;grid-template-columns:auto 1fr;gap:4px 16px">' +
+    var lastPaid = 0;
+    S.raw.recs.forEach(function (r) { if (r.paid && r.dateKey && r.dateKey > lastPaid) lastPaid = r.dateKey; });
+    var gap = S.raw.lastDataKey && minK && minK > E.addDays(S.raw.lastDataKey, 1);
+    var drop = p.dropped && p.dropped.n ? Object.keys(p.dropped.byKind).sort().map(function (k) { return p.dropped.byKind[k] + ' ' + k; }).join(', ') : '';
+    h += '<h2 style="margin-top:16px">' + esc(im.name) + '</h2>' +
+      (gap ? '<div class="alert err">RAW data ends on ' + esc(E.keyLabel(S.raw.lastDataKey)) + ' and this file starts on ' + esc(E.keyLabel(minK)) +
+        '. The days in between are missing: import them too, or they will never be paid.</div>' : '') +
+      '<dl class="small" style="display:grid;grid-template-columns:auto 1fr;gap:4px 16px">' +
+      '<dt>RAW data now</dt><dd>last transaction day ' + esc(E.keyLabel(S.raw.lastDataKey) || '-') + ', last paid transaction day ' + esc(E.keyLabel(lastPaid) || '-') + '</dd>' +
+      '<dt>Left out</dt><dd>' + (drop ? esc(drop) + ' <span class="muted">(only Approved PAYMENT and REFUND are added)</span>' : 'nothing') + '</dd>' +
       '<dt>New transactions</dt><dd><b>' + fresh.length + '</b>' + (fresh.length ? ', ' + esc(E.keyLabel(minK)) + ' to ' + esc(E.keyLabel(maxK)) + ', ' + plural(Object.keys(tids).length, 'TID') : '') + '</dd>' +
       '<dt>Already in RAW data</dt><dd>' + (p.rows.length - fresh.length) + ' (skipped)</dd>' +
       (p.dupInside ? '<dt>Repeated inside the file</dt><dd>' + p.dupInside + ' (skipped)</dd>' : '') +
       '<dt>Dates read as</dt><dd>' + (p.order === 'DMY' ? 'day/month/year' : 'month/day/year') + (p.ambiguous ? ' <b class="neg">(the file does not prove it: check the dates above)</b>' : '') + '</dd>' +
-      (p.unmatched.length ? '<dt>Columns not in RAW data</dt><dd>' + esc(p.unmatched.join(', ')) + ' (ignored)</dd>' : '') + '</dl>' +
+      (p.unmatched.length ? '<dt>Columns not kept</dt><dd><details><summary>' + plural(p.unmatched.length, 'column') + ' of the export are not in RAW data (card fees, BNPL details and so on)</summary>' + esc(p.unmatched.join(', ')) + '</details></dd>' : '') + '</dl>' +
       '<div class="row" style="margin-top:12px"><button class="btn primary" data-action="import-go"' + (fresh.length ? '' : ' disabled') + '>Add ' +
       plural(fresh.length, 'transaction') + ' to RAW data</button></div>';
   }
@@ -886,6 +930,9 @@ function importGo() {
     return S.store.loadRaw(busyStep).then(function (raw) {
       setData(raw, S.log);
       done();
+      mirrorImport({ at: new Date().toISOString(), by: S.auth.email || '', file: S.imp.name, added: out.added || 0, skipped: out.skipped || 0,
+        firstRow: out.start || null, lastRow: out.end || null, left: p.dropped ? p.dropped.n : 0,
+        from: E.keyISO(p.rows.length ? p.rows[0].dk : 0), to: E.keyISO(p.rows.length ? p.rows[p.rows.length - 1].dk : 0) });
       S.imp.plan = null;
       S.imp.result = out.added ? 'Added ' + plural(out.added, 'transaction') + ' to RAW data (rows ' + out.start + ' to ' + out.end + ').' +
         (out.skipped ? ' ' + out.skipped + ' were already there.' : '') : 'Nothing added: all of them are already in RAW data.';
@@ -1033,21 +1080,81 @@ function setFmt(ws, X, col, fromRow, toRow, z, asText) {
   }
 }
 
-/** The bank bulk file in the same layout as Event_01_Batch_23_Nov_2026.xlsx. */
-function downloadBankFile(lines, batchId, payKey) {
+/** The bank bulk file in the Banque Misr template layout (Event_01_Batch_07_Dec_2026.xlsx): yellow D, E, F, H. */
+function bankFileSheet(lines) {
   var rows = E.bankRows(lines);
-  rows.forEach(function (r) { r[9] = Number(r[9]); });
-  var seq = Number(String(batchId).split('-').pop()) || 1;
-  return saveXlsx(E.bankFileName(S.cfg.prefix || 'Event', batchId, payKey), [{
-    name: 'Batch ' + seq, rows: [E.BANK_HEADERS].concat(rows), cols: [12, 11, 10, 31, 31, 12, 18, 17, 17, 13, 6, 19],
-    fmt: function (ws, X) {
-      setFmt(ws, X, 3, 1, rows.length, '@', true);
-      setFmt(ws, X, 4, 1, rows.length, '@', true);
-      setFmt(ws, X, 5, 1, rows.length, '@', true);
-      setFmt(ws, X, 7, 1, rows.length, '#,##0.00');
-      setFmt(ws, X, 9, 1, rows.length, '@');
-    }
-  }]);
+  rows.forEach(function (r) { r[9] = /^\d{1,15}$/.test(String(r[9])) ? Number(r[9]) : r[9]; });
+  return { name: 'Sheet1', rows: [E.BANK_HEADERS].concat(rows), cols: [12, 11, 10, 31, 31, 12, 18, 17, 17, 13, 6],
+    yellow: E.BANK_YELLOW, text: [3, 4, 5], money: [7] };
+}
+function bankTotalC(lines) { return lines.reduce(function (s, x) { return s + Math.round(x.finalC); }, 0); }
+
+/** Finance breakdown (MID, StoreName, Amount). Its total must equal the bank file, or it is not written. */
+function storeOfMid(mid) {
+  var name = '';
+  S.raw.recs.some(function (r) { if (r.mid === mid && r.store) { name = r.store; return true; } return false; });
+  return name;
+}
+function financeFile(mt, bankC, name) {
+  if (mt.totalC !== bankC) {
+    return { ok: false, html: '<b>Finance breakdown not written:</b> MID total ' + esc(E.fmtC(mt.totalC)) + ' is not the bank file total ' + esc(E.fmtC(bankC)) + '.' };
+  }
+  var rows = [['MID', 'StoreName', 'Amount']].concat(mt.rows.map(function (m) { return [m.mid, storeOfMid(m.mid), m.c / 100]; }));
+  rows.push(['', '', ''], ['Total', '', mt.totalC / 100]);
+  window.ESXlsx.save(name, [{ name: 'Sheet1', rows: rows, cols: [18, 24, 16], money: [2], bold: [rows.length - 1] }]);
+  return { ok: true, html: 'Bank file and Finance breakdown downloaded, both ' + esc(E.fmtC(bankC)) + ' EGP (' + plural(mt.rows.length, 'MID') + ').' };
+}
+function financeName(batchId, payKey, draft) {
+  var p = E.keyParts(payKey), seq = String(batchId).split('-').pop();
+  return (draft ? 'DRAFT_' : '') + 'Event_Breakdown_' + ('0' + p.d).slice(-2) + '_' + E.MON[p.m - 1] + '_' + p.y + '_P' + Number(seq || 1);
+}
+function resultMidLines(results) {
+  return results.map(function (r) {
+    return { finalC: r.finalC, mid: r.mid || r.line.salesMid, trx: r.recs.map(function (x) { return { mid: x.mid, amtC: x.amtC }; }) };
+  });
+}
+
+/** Bank file (+ Finance breakdown when the settled results are given). Returns {ok, html} for the message. */
+function downloadBankFile(lines, batchId, payKey, results) {
+  window.ESXlsx.save(E.bankFileName(S.cfg.prefix || 'Event', batchId, payKey), [bankFileSheet(lines)]);
+  if (!results) return { ok: true, html: 'Bank file downloaded.' };
+  return financeFile(E.midTotals(resultMidLines(results)), bankTotalC(lines), financeName(batchId, payKey));
+}
+
+/** Draft files for the ready lines: nothing is written to the sheets. */
+function batchDraft() {
+  var b = S.batch, elig = (b.results || []).filter(E.eligible);
+  if (!elig.length) return;
+  var noBank = elig.filter(function (r) { return r.line.noBank; });
+  if (noBank.length) { toast('Some ready lines have no bank details.', true); return; }
+  var lines = elig.map(bankLineOf), p = E.keyParts(b.payKey);
+  var tag = 'DRAFT_' + (S.cfg.prefix || 'Event') + '_Batch_' + ('0' + p.d).slice(-2) + '_' + E.MON[p.m - 1] + '_' + p.y;
+  window.ESXlsx.save(tag, [bankFileSheet(lines)]);
+  var tie = financeFile(E.midTotals(resultMidLines(elig)), bankTotalC(lines), financeName('EVT-0-1', b.payKey, true));
+  lsSet('es.draft', { at: E.keyLabel(S.today), total: E.fmtC(bankTotalC(lines)), lines: elig.length });
+  b.alert = { kind: tie.ok ? 'info' : 'err', html: tie.html + ' These are drafts: <b>nothing is marked paid</b> until you press Settle.' };
+  refreshRail();
+  renderView();
+}
+
+/** Finance breakdown of a payout from the Payout Log (transactions give the MID of every amount). */
+function payoutFinance(batchId) {
+  var lines = S.log.payouts.filter(function (p) { return p.batch === batchId && p.status !== 'REVERSED'; });
+  if (!lines.length) { toast('Nothing left to pay in ' + batchId + '.', true); return; }
+  busy('Reading the payout log');
+  S.store.payoutTransactions(lines).then(function (list) {
+    done();
+    var ml = lines.map(function (p) {
+      var trx = list.filter(function (x) { return x.line === p.line && x.tid === p.tid; }).map(function (x) {
+        var r = S.byRow[x.row];
+        return { mid: r && r.trx === x.trx ? r.mid : '', amtC: x.amtC };
+      });
+      return { finalC: p.finalC, mid: p.mid, trx: trx };
+    });
+    var bankLines = lines.filter(function (p) { return p.bankCode && p.account; });
+    var tie = financeFile(E.midTotals(ml), bankLines.length === lines.length ? bankTotalC(lines) : E.midTotals(ml).totalC, financeName(batchId, lines[0].payKey));
+    toast(tie.ok ? 'Finance breakdown downloaded (' + E.fmtC(E.midTotals(ml).totalC) + ' EGP).' : tie.html.replace(/<[^>]+>/g, ''), !tie.ok);
+  }).catch(function (e) { done(); toast(e.message, true); });
 }
 
 function bankAgain(batchId) {
@@ -1078,8 +1185,56 @@ function tidBreakdown() {
   ]);
 }
 
-function batchBreakdown() {
+/* Sales breakdown: what the merchant may see. No card number, auth ID, RRN, fees or sheet rows. */
+var SALES_HEAD = ['MID', 'StoreName', 'Status', 'TRX ID', 'Type', 'Date', 'Time', 'currency', 'amount', 'Captured Method', 'Card Type',
+  'Transaction amount', 'Settlement Amount', 'Settleted', 'Settlement Status', 'Channel', 'TID'];
+function salesRow(r) {
+  var ta = E.num(r.trxAmount);
+  return [r.mid, r.store, r.status, r.trx, r.type, E.keyLabel(r.dateKey), E.timeLabel(r.time), r.currency || 'EGP', r.amount === null ? '' : r.amount,
+    r.method, r.cardType, isNaN(ta) ? (r.amount === null ? '' : r.amount) : ta, r.amtC / 100, r.paid ? r.paidLabel : '0',
+    r.paid ? 'SETTLED' : 'NOT SETTLED', r.channel, Number(r.tid) || r.tid];
+}
+function salesList(tid, from, to) {
+  return S.raw.recs.filter(function (r) {
+    return r.tid === tid && !r.dupOf && E.counts(r) && r.dateKey >= from && r.dateKey <= to;
+  }).sort(function (a, b) { return (a.dateKey - b.dateKey) || (E.parseTime(a.time) || 0) - (E.parseTime(b.time) || 0); });
+}
+function salesSummary(tid, from, to, list) {
+  var n = list.length, amt = 0, set = 0, paid = 0, unpaid = 0, mids = {}, stores = {};
+  list.forEach(function (r) {
+    amt += Math.round((r.amount || 0) * 100) * (r.amtC < 0 ? -1 : 1); set += r.amtC;
+    if (r.paid) paid += r.amtC; else unpaid += r.amtC;
+    if (r.mid) mids[r.mid] = 1; if (r.store) stores[r.store] = 1;
+  });
+  return [['TID', tid], ['MID', Object.keys(mids).join(' / ')], ['Store', Object.keys(stores).join(' / ')], ['From', E.keyLabel(from)], ['To', E.keyLabel(to)],
+    ['Transactions', n], ['Amount', amt / 100], ['Settlement Amount', set / 100], ['Settled', paid / 100], ['Not settled yet', unpaid / 100]];
+}
+function tidSalesBreakdown() {
+  var t = S.tid, list = salesList(t.tid, t.from, t.to);
+  if (!list.length) { toast('No approved PAYMENT or REFUND transactions in these dates.', true); return; }
+  saveXlsx(t.tid + ' BD', [
+    { name: 'Breakdown', cols: [16, 18, 10, 18, 10, 12, 9, 8, 10, 14, 11, 12, 14, 13, 14, 8, 13], rows: [SALES_HEAD].concat(list.map(salesRow)) },
+    { name: 'Summary', cols: [20, 28], rows: salesSummary(t.tid, t.from, t.to, list) }
+  ]);
+}
+
+function batchBreakdown(mode) {
   var res = S.batch.results || [];
+  if (mode === 'sales') {
+    var rowsS = [], sum = [['Brand', 'TID', 'From', 'To', 'Transactions', 'Settlement Amount']];
+    res.forEach(function (r) {
+      if (!r.line.tid || !r.line.from || !r.line.to) return;
+      var list = salesList(r.line.tid, r.line.from, r.line.to);
+      list.forEach(function (x) { rowsS.push(salesRow(x)); });
+      sum.push([r.line.brand, r.line.tid, E.keyLabel(r.line.from), E.keyLabel(r.line.to), list.length,
+        list.reduce(function (a, x) { return a + x.amtC; }, 0) / 100]);
+    });
+    saveXlsx('Sales_request_BD_' + E.keyLabel(S.today), [
+      { name: 'Summary', cols: [22, 14, 12, 12, 12, 16], rows: sum },
+      { name: 'Breakdown', cols: [16, 18, 10, 18, 10, 12, 9, 8, 10, 14, 11, 12, 14, 13, 14, 8, 13], rows: [SALES_HEAD].concat(rowsS) }
+    ]);
+    return;
+  }
   var lineRows = res.map(function (r) {
     var L = r.line;
     return [L.row, L.brand, L.tid, L.daysText, E.keyLabel(L.from), E.keyLabel(L.to), L.bankName, L.bankCode, L.account, L.holder, r.cnt, r.amtC / 100,
@@ -1187,7 +1342,7 @@ root.addEventListener('click', function (e) {
       break;
     }
     case 'tid-pay': tidPay(); break;
-    case 'tid-breakdown': if (S.tid.from && S.tid.to) tidBreakdown(); else toast('Pick the dates first.', true); break;
+    case 'tid-breakdown': if (S.tid.from && S.tid.to) (el.getAttribute('data-mode') === 'sales' ? tidSalesBreakdown() : tidBreakdown()); else toast('Pick the dates first.', true); break;
     case 'tid-to-batch': {
       var L = tidLine();
       L.row = (S.batch.lines.reduce(function (m, l) { return Math.max(m, l.row || 0); }, 0)) + 1;
@@ -1208,7 +1363,9 @@ root.addEventListener('click', function (e) {
         .then(function (y) { if (!y) return; S.batch.lines = []; S.batch.results = null; S.batch.source = ''; S.batch.alert = null; saveDraft(); refreshRail(); renderView(); });
       break;
     case 'batch-pay': batchPay(); break;
-    case 'batch-breakdown': batchBreakdown(); break;
+    case 'batch-breakdown': batchBreakdown(el.getAttribute('data-mode')); break;
+    case 'batch-draft': batchDraft(); break;
+    case 'payout-finance': payoutFinance(el.getAttribute('data-batch')); break;
     case 'bank-again': bankAgain(el.getAttribute('data-batch')); break;
     case 'line-remove': {
       var li = S.batch.lines[Number(el.getAttribute('data-i'))];

@@ -329,6 +329,15 @@ function demoBooks(E, todayKey, opts) {
   r0[7] = 'TX-' + mids[0].pre + (++mids[0].seq); r0[8] = 'REFUND'; r0[12] = 250; r0[24] = -250; r0[26] = '0';
   formulas[(rows.length + 1) + ',27'] = '=IF(AA' + (rows.length + 2) + '="0","NOTSETTLED","SETTLED")';
   rows.push(r0);
+  // an approved VOID and a rejected payment: neither carries money
+  var v0 = rows[rows.length - 6].slice();
+  v0[7] = 'TX-' + mids[0].pre + (++mids[0].seq); v0[8] = 'VOID'; v0[12] = 1; v0[24] = -0.99; v0[26] = '0';
+  formulas[(rows.length + 1) + ',27'] = '=IF(AA' + (rows.length + 2) + '="0","NOTSETTLED","SETTLED")';
+  rows.push(v0);
+  var j0 = rows[rows.length - 7].slice();
+  j0[7] = 'TX-' + mids[0].pre + (++mids[0].seq); j0[6] = 'Rejected'; j0[24] = 0; j0[26] = '0';
+  formulas[(rows.length + 1) + ',27'] = '=IF(AA' + (rows.length + 2) + '="0","NOTSETTLED","SETTLED")';
+  rows.push(j0);
   var dup = rows[rows.length - 9].slice();
   formulas[(rows.length + 1) + ',27'] = '=IF(AA' + (rows.length + 2) + '="0","NOTSETTLED","SETTLED")';
   rows.push(dup);

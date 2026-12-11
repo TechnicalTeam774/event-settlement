@@ -23,16 +23,40 @@ A browser tool for paying event vendors per terminal (TID) from a team Google Sh
 6. Day and month swapped by pasting `dd/mm/yyyy` text into an `en_US` sheet are corrected in memory from the
    transaction order (TX numbers grow with time), and shown on the Data check page.
 
+7. Only **Approved PAYMENT and REFUND** rows carry money. VOID, REVERSAL and anything not Approved are never counted
+   and are left out by Import. A REFUND always reduces the amount.
+8. Nothing is written to the sheet until **Settle**. "Download files (not settled)" gives draft files only.
+9. The Finance breakdown (MID, StoreName, Amount) is written only when its total equals the bank file total.
+
+## Files it makes
+
+| File | Use |
+| --- | --- |
+| `Event_01_Batch_07_Dec_2026.xlsx` | Banque Misr bulk transfer template: CreditorName, CreditorAccountNumber, CreditorBank (bank code, wallets = MIDG), TransactionAmount in yellow, Comments = TID |
+| `Event_Breakdown_07_Dec_2026_P1.xlsx` | For Finance: one line per MID, same total as the bank file |
+| `<TID> BD.xlsx` | Breakdown for Sales / the merchant: no card number, auth ID or RRN |
+| `TID_<tid>_<from>_to_<to>.xlsx` | Breakdown for Operations: every column |
+
+## Database copy
+
+The Google Sheets stay the source of truth. After every read of the Payout Log the tool keeps a snapshot in the browser
+(`es.payouts`, and `es.imports` for each import). The FinOps portal copies every `es.` key to its Supabase database
+(table `records`) and to the team sheet, so no extra table is needed.
+
+## Tests
+
+`node tests/engine.test.js` (rules, invented data) and `node tests/ui.test.js` (Playwright on `demo.html`).
+
 ## Pages
 
 | Page | Use |
 | --- | --- |
 | Settle a TID | Pick a TID, see every day paid or unpaid, choose dates, mark paid on a payout date |
-| Sales request | Open the Sales file, check every line, mark paid and download the bank bulk file |
+| Sales request | Open the Sales file, check every line, download draft files, then Settle (mark paid, bank file, Finance breakdown) |
 | Search | Find any transaction by TID, TRX ID, card digits, auth ID, amount or date |
 | Unpaid | Unpaid money per TID |
 | Payouts | Every payout made with the tool: bank file again, breakdown, undo |
-| Import | Add the Kashier transactions export to `RAW data` without duplicates |
+| Import | Add the Kashier transactions export as it comes from the portal: RAW data columns only, Approved PAYMENT/REFUND only, oldest first, no duplicates |
 | Data check | Unpaid rows with swapped dates, duplicates, missing dates |
 
 ## Setup
