@@ -47,6 +47,8 @@ Only the unfinished Sales request (`es.batch`) is copied by the portal, like eve
 
 `node tests/engine.test.js` (rules, invented data) and `PORTAL_DIR=<clone of technicalteam774.github.io> node tests/ui.test.js` (Playwright on `demo.html`, served with the portal's kit files as on the live site).
 
+After a push, check the live site: the SHA-256 of `js/app.js` at technicalteam774.github.io/event-settlement/ must equal the one on main. If the Pages deploy fails or stays queued, a new commit to main starts a new deploy.
+
 ## Pages
 
 | Page | Use |
