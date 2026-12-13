@@ -16,6 +16,7 @@ function FakeSheets(opts) {
   this.latency = opts.latency || 0;
   this.failNext = [];        // [{match: RegExp on "METHOD url", status, once}]
   this.user = opts.user || 'you@example.com';
+  this.maxUrl = opts.maxUrl || 15000;
   this.fetch = this.fetch.bind(this);
 }
 
@@ -154,6 +155,8 @@ FakeSheets.prototype.fetch = function (url, opts) {
   var method = (opts.method || 'GET').toUpperCase();
   var key = method + ' ' + url;
   this.calls.push({ method: method, url: url, body: opts.body ? JSON.parse(opts.body) : null });
+  // Google refuses very long URLs without CORS headers: the browser only sees a network error
+  if (url.length > (this.maxUrl || 15000)) return Promise.reject(new TypeError('Failed to fetch (URL ' + url.length + ' chars)'));
   return new Promise(function (resolve) { setTimeout(resolve, self.latency); }).then(function () {
     for (var i = 0; i < self.failNext.length; i++) {
       var f = self.failNext[i];

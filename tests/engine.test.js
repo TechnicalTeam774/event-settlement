@@ -245,6 +245,73 @@ ta('Fill Rate % and VAT: only empty cells, only rows whose amounts tie, checked 
   }).then(function (again) { assert.strictEqual(again.written, 0, 'second run writes nothing'); });
 });
 
+ta('Mark paid with hundreds of scattered rows: short URLs only, all rows stamped; Undo of a stopped payout', function () {
+  var SH = require('../js/sheets.js');
+  var fake = new FK.FakeSheets({ user: 'you@example.com', maxUrl: 450 });
+  var books = FK.demoBooks(E, 20261211, { seed: 7 });
+  fake.addBook('raw', books.raw); fake.addBook('log', books.log);
+  var client = new SH.SheetsClient({ fetch: fake.fetch, getToken: function () { return 't'; }, rangeChars: 250 });
+  var store = new SH.Store(client, { sheetId: 'raw', logId: 'log', rawTab: 'RAW data' }, function () { return 'you@example.com'; });
+  return store.loadRaw().then(function (raw) {
+    var idx = E.tidIndex(raw.recs, raw.todayKey), tid = Object.keys(idx).filter(function (t) { return idx[t].unpaidN; })
+      .sort(function (a, b) { return idx[b].unpaidN - idx[a].unpaidN; })[0];
+    var L = { row: 1, tid: tid, from: idx[tid].firstUnpaid, to: idx[tid].lastUnpaid, adjC: 0, adjInvalid: false, adjReason: '', brand: 'B',
+      bankName: 'NBE', bankCode: 'NBE', account: '123', holder: 'H', accountIsNumber: false, noBank: false, done: false };
+    var ctx = { todayKey: raw.todayKey, lastDataKey: raw.lastDataKey, paidAdj: {} };
+    var res = E.computeLines([L], raw.recs, ctx);
+    var runs = E.rowRuns(res[0].rowsToStamp).length;
+    assert.ok(runs > 5, 'rows are scattered (' + runs + ' runs)');
+    return store.settle({ lines: [L], expected: res, payKey: raw.todayKey, source: 'test' }).then(function (out) {
+      assert.strictEqual(out.notConfirmed, 0);
+      assert.ok(fake.calls.every(function (c) { return c.url.length <= 450 || c.method !== 'GET'; }), 'no long URL');
+      return store.loadRaw().then(function (r2) {
+        var still = r2.recs.filter(function (x) { return res[0].rowsToStamp.indexOf(x.row) >= 0 && !x.paid; });
+        assert.strictEqual(still.length, 0, 'every row stamped');
+        return store.loadLog();
+      });
+    }).then(function (log) {
+      assert.strictEqual(log.payouts[log.payouts.length - 1].status, 'PAID');
+    });
+  });
+});
+
+ta('A payout that stopped before marking rows (like 13 Dec) can be undone: log says REVERSED, RAW data untouched', function () {
+  var SH = require('../js/sheets.js');
+  var fake = new FK.FakeSheets({ user: 'you@example.com', maxUrl: 450 });
+  var books = FK.demoBooks(E, 20261211, { seed: 7 });
+  fake.addBook('raw', books.raw); fake.addBook('log', books.log);
+  var client = new SH.SheetsClient({ fetch: fake.fetch, getToken: function () { return 't'; }, rangeChars: 250 });
+  var store = new SH.Store(client, { sheetId: 'raw', logId: 'log', rawTab: 'RAW data' }, function () { return 'you@example.com'; });
+  var res, L, before;
+  return store.loadRaw().then(function (raw) {
+    var idx = E.tidIndex(raw.recs, raw.todayKey), tid = Object.keys(idx).filter(function (t) { return idx[t].unpaidN; })
+      .sort(function (a, b) { return idx[b].unpaidN - idx[a].unpaidN; })[0];
+    L = { row: 1, tid: tid, from: idx[tid].firstUnpaid, to: idx[tid].lastUnpaid, adjC: 0, adjInvalid: false, adjReason: '', brand: 'B',
+      bankName: 'NBE', bankCode: 'NBE', account: '123', holder: 'H', accountIsNumber: false, noBank: false, done: false };
+    res = E.computeLines([L], raw.recs, { todayKey: raw.todayKey, lastDataKey: raw.lastDataKey, paidAdj: {} });
+    before = JSON.stringify(fake.books.raw.sheets[0].cells);
+    // the read before marking fails like Jimy's long URL did (a bare network error, every retry)
+    for (var k = 0; k < 6; k++) fake.failNext.push({ match: /valueRenderOption=FORMULA/, network: true });
+    return store.settle({ lines: [L], expected: res, payKey: raw.todayKey, source: 'test' }).then(function () { throw new Error('should stop'); }, function (e) {
+      assert.ok(/No connection/.test(e.message));
+    });
+  }).then(function () {
+    assert.strictEqual(JSON.stringify(fake.books.raw.sheets[0].cells), before, 'RAW data not touched');
+    fake.failNext = [];
+    return store.loadLog();
+  }).then(function (log) {
+    var p = log.payouts[log.payouts.length - 1];
+    assert.strictEqual(p.status, 'STAMPING');
+    return store.reverse(p.batch, null, 'Stopped: no connection').then(function (rv) {
+      assert.strictEqual(rv.trx, 0); assert.strictEqual(rv.never, res[0].rowsToStamp.length); assert.strictEqual(rv.skipped.length, 0);
+      assert.strictEqual(JSON.stringify(fake.books.raw.sheets[0].cells), before, 'still not touched');
+      return store.loadLog();
+    });
+  }).then(function (log) {
+    assert.strictEqual(log.payouts[log.payouts.length - 1].status, 'REVERSED');
+  });
+});
+
 asyncTests.reduce(function (p, x) {
   return p.then(function () { return x[1](); }).then(function () { n++; console.log('ok  ' + x[0]); });
 }, Promise.resolve()).then(function () { console.log(n + ' engine checks passed'); }, function (e) { console.error('FAIL', e && e.stack || e); process.exitCode = 1; });
