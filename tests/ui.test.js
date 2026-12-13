@@ -85,6 +85,15 @@ server.listen(0, async function () {
     var bank = files.filter(function (f) { return /_Batch_/.test(f); })[0], fin = files.filter(function (f) { return /Event_Breakdown_/.test(f); })[0];
     assert.ok(bank && fin, 'bank file and finance breakdown after Settle: ' + files.join(', '));
     var b = sheet(bank), f = sheet(fin);
+    var fw = X.read(fs.readFileSync(fin), { type: 'buffer' });
+    assert.strictEqual(fw.SheetNames[0], 'Finance');
+    assert.strictEqual(fw.SheetNames.length, 1 + (b.length - 1), 'one tab per paid TID: ' + fw.SheetNames.join(','));
+    fw.SheetNames.slice(1).forEach(function (nm) {
+      var tb = X.utils.sheet_to_json(fw.Sheets[nm], { header: 1, defval: '' });
+      var bankRow = b.filter(function (r) { return String(r[9]) === nm; })[0];
+      assert.ok(bankRow, 'tab ' + nm + ' has a bank line');
+      assert.strictEqual(Math.round(tb[tb.length - 1][12] * 100), Math.round(bankRow[7] * 100), 'tab ' + nm + ' total = its bank amount');
+    });
     assert.strictEqual(b[0].length, 11);
     var bankC = b.slice(1).reduce(function (s, r) { return s + Math.round(r[7] * 100); }, 0);
     var finRows = f.slice(1).filter(function (r) { return /^MID-/.test(r[0]); });
@@ -93,7 +102,7 @@ server.listen(0, async function () {
     assert.strictEqual(Math.round(Number(String(ready).replace(/[^\d.]/g, '')) * 100), bankC);
     var raw = fs.readFileSync(bank).toString('latin1');
     assert.ok(raw.indexOf('FFFFFF00') > 0, 'yellow columns');
-    ok('Settle: bank file (11 columns, yellow) ' + (bankC / 100) + ' = Finance breakdown ' + (finC / 100) + ' over ' + finRows.length + ' MIDs = screen total');
+    ok('Settle: bank file (11 columns, yellow) ' + (bankC / 100) + ' = Finance breakdown ' + (finC / 100) + ' over ' + finRows.length + ' MIDs = screen total; breakdown has a tab per TID (' + (fw.SheetNames.length - 1) + ') each equal to its bank line');
     assert.strictEqual(await pg.evaluate(function () { return localStorage.getItem('es.draft'); }), null);
     var kept = await pg.evaluate(function () { return localStorage.getItem('es.batch.demo'); });
     assert.ok(kept === null || JSON.parse(kept).lines.every(function (l) { return !l.done; }), 'settled lines are not kept in the browser copy');
@@ -104,6 +113,8 @@ server.listen(0, async function () {
     var again = await save(function () { return pg.click('[data-action="payout-finance"]'); });
     var f2 = sheet(again[0]);
     assert.strictEqual(JSON.stringify(f2), JSON.stringify(f));
+    var all = function (file) { var w = X.read(fs.readFileSync(file), { type: 'buffer' }); return JSON.stringify(w.SheetNames.map(function (nm) { return [nm, X.utils.sheet_to_json(w.Sheets[nm], { header: 1, defval: '' })]; })); };
+    assert.strictEqual(all(again[0]), all(fin), 'every tab the same');
     ok('Finance breakdown from Payouts is the same file');
 
     // Settle a TID: the bank is typed by name; the code comes from the Swift list
@@ -132,9 +143,18 @@ server.listen(0, async function () {
     var got2 = [];
     p2.on('download', function (d) { got2.push(d); });
     await p2.click('.modal .foot .btn.primary');
-    for (var w2 = 0; w2 < 60 && !got2.length; w2++) await p2.waitForTimeout(100);
-    var bf = path.join(dir, got2[0].suggestedFilename()); await got2[0].saveAs(bf);
+    for (var w2 = 0; w2 < 60 && got2.length < 2; w2++) await p2.waitForTimeout(100);
+    var saved2 = [];
+    for (var g2 = 0; g2 < got2.length; g2++) { var f2p = path.join(dir, 'single_' + got2[g2].suggestedFilename()); await got2[g2].saveAs(f2p); saved2.push(f2p); }
+    var bf = saved2.filter(function (f) { return /_Batch_/.test(f); })[0], bdf = saved2.filter(function (f) { return /Event_Breakdown_/.test(f); })[0];
+    assert.ok(bf && bdf, 'bank file and breakdown after Mark paid on one TID: ' + saved2.join(', '));
+    var bdw = X.read(fs.readFileSync(bdf), { type: 'buffer' });
+    assert.deepStrictEqual(bdw.SheetNames, ['Finance', tidNow]);
+    var tab = X.utils.sheet_to_json(bdw.Sheets[tidNow], { header: 1, defval: '' });
+    assert.ok(!JSON.stringify(tab).match(/\*\*\*\*/), 'no card numbers in the TID tab');
     var br = sheet(bf);
+    var tabTotal = tab[tab.length - 1][12];
+    assert.strictEqual(Math.round(tabTotal * 100), Math.round(br[1][7] * 100), 'TID tab total = bank amount');
     assert.strictEqual(br.length, 2);
     assert.strictEqual(br[1][3], 'Test Holder'); assert.strictEqual(String(br[1][4]), '1485010284738200019');
     assert.strictEqual(br[1][5], 'NBE'); assert.strictEqual(String(br[1][9]), tidNow);
