@@ -560,9 +560,9 @@ function tidPay() {
     if (!yes) return;
     runSettle([L], [res], t.payKey, 'Settle a TID').then(function (out) {
       if (!out) return;
-      if (!L.noBank) downloadBankFile(out.paid.map(bankLineOf), out.batchId, out.payKey);
+      var tie1 = L.noBank ? null : downloadBankFile(out.paid.map(bankLineOf), out.batchId, out.payKey, out.paid);
       S.tid.alert = { kind: 'ok', html: 'Paid: ' + esc(out.batchId) + ', ' + plural(out.trx, 'transaction') + ', ' + E.fmtC(out.total) + ' EGP.' +
-        (L.noBank ? '' : ' The bank file was downloaded.') };
+        (L.noBank ? '' : ' ' + tie1.html) };
       S.tid.adjText = ''; S.tid.adjReason = '';
       var info = S.idx[S.tid.tid];
       S.tid.from = info && info.firstUnpaid || null; S.tid.to = info && info.lastUnpaid || null;
@@ -1166,14 +1166,41 @@ function storeOfMid(mid) {
   S.raw.recs.some(function (r) { if (r.mid === mid && r.store) { name = r.store; return true; } return false; });
   return name;
 }
-function financeFile(mt, bankC, name) {
+/**
+ * Breakdown file: tab "Finance" (MID, StoreName, Amount) and one tab per TID with its transactions (Sales columns: no card
+ * number, auth ID or RRN). tids: [{tid, recs, label}] where label is the payout date written in Settleted ('' for drafts).
+ */
+function financeFile(mt, bankC, name, tids) {
   if (mt.totalC !== bankC) {
-    return { ok: false, html: '<b>Finance breakdown not written:</b> MID total ' + esc(E.fmtC(mt.totalC)) + ' is not the bank file total ' + esc(E.fmtC(bankC)) + '.' };
+    return { ok: false, html: '<b>Breakdown not written:</b> MID total ' + esc(E.fmtC(mt.totalC)) + ' is not the bank file total ' + esc(E.fmtC(bankC)) + '.' };
   }
   var rows = [['MID', 'StoreName', 'Amount']].concat(mt.rows.map(function (m) { return [m.mid, storeOfMid(m.mid), m.c / 100]; }));
   rows.push(['', '', ''], ['Total', '', mt.totalC / 100]);
-  window.ESXlsx.save(name, [{ name: 'Sheet1', rows: rows, cols: [18, 24, 16], money: [2], bold: [rows.length - 1] }]);
-  return { ok: true, html: 'Bank file and Finance breakdown downloaded, both ' + esc(E.fmtC(bankC)) + ' EGP (' + plural(mt.rows.length, 'MID') + ').' };
+  var sheets = [{ name: 'Finance', rows: rows, cols: [18, 24, 16], money: [2], bold: [rows.length - 1] }], used = { finance: 1 };
+  (tids || []).forEach(function (t) {
+    var nm = String(t.tid), k = 2;
+    while (used[nm.toLowerCase()]) nm = String(t.tid) + '-' + (k++);
+    used[nm.toLowerCase()] = 1;
+    var list = t.recs.slice().sort(function (a, b) { return (a.dateKey - b.dateKey) || (E.parseTime(a.time) || 0) - (E.parseTime(b.time) || 0); });
+    var body = list.map(function (r) {
+      var row = salesRow(r);
+      if (t.label !== undefined) { row[13] = t.label || '0'; row[14] = t.label ? 'SETTLED' : 'NOT SETTLED'; }
+      return row;
+    });
+    var sum = list.reduce(function (a, r) { return a + r.amtC; }, 0);
+    body.push(SALES_HEAD.map(function () { return ''; }));
+    var tot = SALES_HEAD.map(function () { return ''; }); tot[0] = 'Total'; tot[3] = list.length + ' transactions'; tot[12] = sum / 100;
+    body.push(tot);
+    sheets.push({ name: nm.slice(0, 31), rows: [SALES_HEAD].concat(body), cols: [16, 18, 10, 18, 10, 12, 9, 8, 10, 14, 11, 12, 14, 13, 14, 8, 13],
+      money: [8, 11, 12], bold: [body.length] });
+  });
+  window.ESXlsx.save(name, sheets);
+  return { ok: true, html: 'Bank file and breakdown downloaded, both ' + esc(E.fmtC(bankC)) + ' EGP (' + plural(mt.rows.length, 'MID') +
+    (tids && tids.length ? ', ' + plural(tids.length, 'TID') + ' each in its own tab' : '') + ').' };
+}
+/** One tab per paid line: the transactions it counted. */
+function tidTabs(results, label) {
+  return results.map(function (r) { return { tid: r.line.tid, recs: r.recs, label: label }; });
 }
 function financeName(batchId, payKey, draft) {
   var p = E.keyParts(payKey), seq = String(batchId).split('-').pop();
@@ -1189,7 +1216,7 @@ function resultMidLines(results) {
 function downloadBankFile(lines, batchId, payKey, results) {
   window.ESXlsx.save(E.bankFileName(S.cfg.prefix || 'Event', batchId, payKey), [bankFileSheet(lines)]);
   if (!results) return { ok: true, html: 'Bank file downloaded.' };
-  return financeFile(E.midTotals(resultMidLines(results)), bankTotalC(lines), financeName(batchId, payKey));
+  return financeFile(E.midTotals(resultMidLines(results)), bankTotalC(lines), financeName(batchId, payKey), tidTabs(results, E.payLabel(payKey)));
 }
 
 /** Draft files for the ready lines: nothing is written to the sheets. */
@@ -1201,7 +1228,7 @@ function batchDraft() {
   var lines = elig.map(bankLineOf), p = E.keyParts(b.payKey);
   var tag = 'DRAFT_' + (S.cfg.prefix || 'Event') + '_Batch_' + ('0' + p.d).slice(-2) + '_' + E.MON[p.m - 1] + '_' + p.y;
   window.ESXlsx.save(tag, [bankFileSheet(lines)]);
-  var tie = financeFile(E.midTotals(resultMidLines(elig)), bankTotalC(lines), financeName('EVT-0-1', b.payKey, true));
+  var tie = financeFile(E.midTotals(resultMidLines(elig)), bankTotalC(lines), financeName('EVT-0-1', b.payKey, true), tidTabs(elig, ''));
   lsSet('es.draft', { at: E.keyLabel(S.today), total: E.fmtC(bankTotalC(lines)), lines: elig.length });
   b.alert = { kind: tie.ok ? 'info' : 'err', html: tie.html + ' These are drafts: <b>nothing is marked paid</b> until you press Settle.' };
   refreshRail();
@@ -1222,8 +1249,15 @@ function payoutFinance(batchId) {
       });
       return { finalC: p.finalC, mid: p.mid, trx: trx };
     });
+    var tabs = lines.map(function (p) {
+      var recs = list.filter(function (x) { return x.line === p.line && x.tid === p.tid; }).map(function (x) {
+        var r = S.byRow[x.row];
+        return r && r.trx === x.trx ? r : null;
+      }).filter(Boolean);
+      return { tid: p.tid, recs: recs, label: E.payLabel(p.payKey) };
+    });
     var bankLines = lines.filter(function (p) { return p.bankCode && p.account; });
-    var tie = financeFile(E.midTotals(ml), bankLines.length === lines.length ? bankTotalC(lines) : E.midTotals(ml).totalC, financeName(batchId, lines[0].payKey));
+    var tie = financeFile(E.midTotals(ml), bankLines.length === lines.length ? bankTotalC(lines) : E.midTotals(ml).totalC, financeName(batchId, lines[0].payKey), tabs);
     toast(tie.ok ? 'Finance breakdown downloaded (' + E.fmtC(E.midTotals(ml).totalC) + ' EGP).' : tie.html.replace(/<[^>]+>/g, ''), !tie.ok);
   }).catch(function (e) { done(); toast(e.message, true); });
 }
