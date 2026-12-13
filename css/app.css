@@ -72,6 +72,7 @@ main { padding: 22px 28px 80px; min-width: 0; }
 .id { font-family: var(--mono); font-size: 12.5px; letter-spacing: -.01em; }
 .num { text-align: right; white-space: nowrap; }
 .neg { color: var(--block); }
+.ok-text { color: var(--ok); }
 .nowrap { white-space: nowrap; }
 
 /* ---------- controls ---------- */

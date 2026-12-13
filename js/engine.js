@@ -382,6 +382,51 @@ function esBankGuess_(name) {
   return codes.length === 1 ? codes[0] : '';
 }
 
+/** Every bank code whose English or Arabic name holds all the words typed. */
+function esBankHits_(name) {
+  var want = esBankTokens_(name), hit = {};
+  if (!want.length) return [];
+  ES_BANKS.forEach(function (b) {
+    [b[2], b[3]].forEach(function (full) {
+      var have = esBankTokens_(full);
+      if (want.every(function (w) { return have.indexOf(w) >= 0; })) hit[b[0]] = 1;
+    });
+  });
+  return Object.keys(hit).sort();
+}
+
+/** One bank by its file code: {code, swift, en, ar} or null. */
+function esBankInfo_(code) {
+  var c = String(code || '').trim().toUpperCase();
+  for (var i = 0; i < ES_BANKS.length; i++) if (ES_BANKS[i][0] === c) return { code: c, swift: ES_BANKS[i][1], en: ES_BANKS[i][2], ar: ES_BANKS[i][3] };
+  return null;
+}
+
+/**
+ * A bank name as a person types it (English or Arabic, or the code itself) -> the code for the bank file.
+ * {code, how: 'list' (Banks tab / known name or code) | 'name' (one bank's name holds every word) | '',
+ *  matches: [codes] when more than one bank fits}. Nothing is guessed when two banks fit.
+ */
+function esBankResolve_(text, st) {
+  var raw = String(text === null || text === undefined ? '' : text).trim();
+  if (!raw) return { code: '', how: '', matches: [] };
+  var n = esNormText_(raw);
+  for (var i = 0; i < ES_BANKS.length; i++) {
+    var b = ES_BANKS[i];
+    if (n === esNormText_(b[2]) || n === esNormText_(b[3]) || n === b[0].toLowerCase() || n === b[1].toLowerCase()) return { code: b[0], how: 'list', matches: [b[0]] };
+  }
+  var known = st ? esBankCode_(raw, st) : '';
+  if (known) return { code: known, how: 'list', matches: [known] };
+  if (/(^|\s)(cash|wallet)(\s|$)|كاش|محفظ/.test(n)) return { code: 'MIDG', how: 'name', matches: ['MIDG'] };
+  var hits = esBankHits_(raw);
+  return hits.length === 1 ? { code: hits[0], how: 'name', matches: hits } : { code: '', how: '', matches: hits };
+}
+
+/** TRX ID as a key: no spaces, no leading apostrophe, upper case. Used for every duplicate check. */
+function esTrxKey_(v) {
+  return String(v === null || v === undefined ? '' : v).replace(/[\s\u00A0\u200B-\u200F\uFEFF]/g, '').replace(/^'+/, '').toUpperCase();
+}
+
 /**
  * lines: [{row, tid, from, to, done, dateError, manualDates, parsedDates, adjC, adjInvalid,
  *          adjReason, bankCode, bankName, account, accountIsNumber, holder, noBank}]
@@ -681,12 +726,12 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
   data.forEach(function (d) {
     var trx = String(d.r[map[kTrx]] === undefined || d.r[map[kTrx]] === null ? '' : d.r[map[kTrx]]).trim();
     if (!trx) { errs.push('Row ' + d.line + ': TRX ID is empty'); return; }
-    if (seen[trx]) { dupInside++; return; }
+    if (seen[esTrxKey_(trx)]) { dupInside++; return; }
     var dk = cellKey(d.r[jd]);
     if (!dk) { errs.push('Row ' + d.line + ': date not readable "' + (typeof d.r[jd] === 'object' ? JSON.stringify(d.r[jd]) : d.r[jd]) + '"'); return; }
     if (dk > todayKey) { errs.push('Row ' + d.line + ': date in the future ' + esKeyLabel_(dk)); return; }
     if (!esNormTid_(d.r[map[kTid]])) { errs.push('Row ' + d.line + ': TID is empty'); return; }
-    seen[trx] = 1;
+    seen[esTrxKey_(trx)] = 1;
     var vals = [];
     for (var c = 0; c < width; c++) vals.push('');
     Object.keys(map).forEach(function (ks) {
@@ -791,8 +836,8 @@ function esMarkDuplicates_(recs) {
   var groups = {}, out = { trx: 0, rows: 0 };
   for (var i = 0; i < recs.length; i++) {
     var r = recs[i];
-    if (esTrxSeq_(r.trx) === null) continue;
-    var k = r.trx.toUpperCase();
+    var k = esTrxKey_(r.trx);
+    if (esTrxSeq_(k) === null) continue;
     (groups[k] = groups[k] || []).push(r);
   }
   Object.keys(groups).forEach(function (k) {
@@ -1166,7 +1211,7 @@ function esTodayKey_(now) {
 // == PURE END ==
 
 var api = {
-  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, IMPORT_ALIASES: ES_IMPORT_ALIASES, typeOk: esTypeOk_, approved: esApproved_, counts: esCounts_, signedC: esSignedC_, BANK_HEADERS: ES_BANK_HEADERS, BANK_YELLOW: ES_BANK_YELLOW, BANKS: ES_BANKS, SWIFT: ES_SWIFT, bankGuess: esBankGuess_, midTotals: esMidTotals_, shiftMonth: esShiftMonth_,
+  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, IMPORT_ALIASES: ES_IMPORT_ALIASES, typeOk: esTypeOk_, approved: esApproved_, counts: esCounts_, signedC: esSignedC_, BANK_HEADERS: ES_BANK_HEADERS, BANK_YELLOW: ES_BANK_YELLOW, BANKS: ES_BANKS, SWIFT: ES_SWIFT, bankGuess: esBankGuess_, bankHits: esBankHits_, bankInfo: esBankInfo_, bankResolve: esBankResolve_, trxKey: esTrxKey_, midTotals: esMidTotals_, shiftMonth: esShiftMonth_,
   RAW_FIELDS: ES_RAW_FIELDS, RAW_REQUIRED: ES_RAW_REQUIRED,
   isDate: esIsDate_, key: esKey_, keyParts: esKeyParts_, validYMD: esValidYMD_, serialToKey: esSerialToKey_,
   keyToSerial: esKeyToSerial_, addDays: esAddDays_, keyLabel: esKeyLabel_, payLabel: esPayLabel_, keyDMY: esKeyDMY_,

@@ -28,7 +28,7 @@ var S = {
 
 function freshTid(tid) {
   return { tid: tid, input: tid, from: null, to: null, pick: false, adjText: '', adjReason: '', brand: '', account: '',
-    holder: '', bankCode: '', payKey: E.todayKey(), prefill: null, alert: null };
+    holder: '', bankName: '', bankCode: '', payKey: E.todayKey(), prefill: null, alert: null };
 }
 
 /* ------------------------------------------------------------------ */
@@ -309,6 +309,7 @@ function renderView() {
   var fn = { tid: viewTid, batch: viewBatch, search: viewSearch, unpaid: viewUnpaid, payouts: viewPayouts,
     import: viewImport, check: viewCheck, settings: viewSettings }[S.view] || viewTid;
   m.innerHTML = fn();
+  ensureBankList();
   afterRender();
 }
 function refreshRail() { var rail = $('.rail'); if (rail) rail.innerHTML = railLinks(); }
@@ -344,6 +345,7 @@ function selectTid(tid, from, to) {
     var lp = lastPayout(tid);
     if (lp) {
       t.brand = lp.brand; t.account = lp.account; t.holder = lp.holder; t.bankCode = lp.bankCode;
+      t.bankName = bankLabel(lp.bankName, lp.bankCode);
       t.prefill = { batch: lp.batch, payKey: lp.payKey };
     }
   }
@@ -352,9 +354,9 @@ function selectTid(tid, from, to) {
 
 function tidLine() {
   var t = S.tid, adj = parseAdj(t.adjText);
-  var noBank = !(t.account || t.holder || t.bankCode);
+  var noBank = !(t.account || t.holder || t.bankName.trim());
   return { row: 1, tid: t.tid, from: t.from, to: t.to, adjC: adj.c, adjInvalid: adj.bad, adjReason: t.adjReason.trim(),
-    brand: t.brand.trim(), bankName: t.bankCode, bankCode: t.bankCode, account: t.account.replace(/\s/g, ''),
+    brand: t.brand.trim(), bankName: t.bankName.trim(), bankCode: t.bankCode, account: t.account.replace(/\s/g, ''),
     holder: t.holder.trim(), accountIsNumber: false, noBank: noBank, done: false };
 }
 
@@ -432,12 +434,13 @@ function tidCalcHtml() {
     dateField('Payout date', 'tid.payKey', t.payKey) +
     '<label class="field"><span>Adjustment (EGP, optional)</span><input type="text" inputmode="decimal" data-bind="tid.adjText" value="' + esc(t.adjText) + '" placeholder="e.g. 250 or -100" style="width:150px"></label>' +
     '<label class="field grow"><span>Adjustment reason</span><input type="text" data-bind="tid.adjReason" value="' + esc(t.adjReason) + '"></label></div>' +
-    '<details class="more-box" style="margin-top:14px"' + (t.account || t.holder || t.bankCode ? ' open' : '') + '><summary>Bank details for the bank file' +
+    '<details class="more-box" style="margin-top:14px"' + (t.account || t.holder || t.bankName ? ' open' : '') + '><summary>Bank details for the bank file' +
     (t.prefill ? ' <span class="small muted">(from payout ' + esc(t.prefill.batch) + ': make sure this TID still belongs to this vendor)</span>' : '') + '</summary>' +
     '<div class="row"><label class="field"><span>Brand name</span><input type="text" data-bind="tid.brand" value="' + esc(t.brand) + '"></label>' +
     '<label class="field"><span>Account holder</span><input type="text" data-bind="tid.holder" value="' + esc(t.holder) + '" dir="auto"></label>' +
     '<label class="field"><span>Account number</span><input type="text" class="id" data-bind="tid.account" value="' + esc(t.account) + '"></label>' +
-    '<label class="field"><span>Bank code</span>' + bankSelect('tid.bankCode', t.bankCode) + '</label></div>' +
+    '<label class="field grow"><span>Bank (name in English or Arabic)</span>' + bankNameInput('tid.bankName', t.bankName) + '</label></div>' +
+    '<div id="tid-bank-hint">' + bankHint(t.bankName) + '</div>' +
     '<p class="small muted" style="margin:8px 0 0">Leave all four empty to mark the money paid without a bank file (for example, paid another way).</p></details>' +
     '<div class="row" style="margin-top:16px"><button class="btn primary" data-action="tid-pay"' + (ready ? '' : ' disabled') + '>Mark paid</button>' +
     '<button class="btn" data-action="tid-to-batch"' + (ready && !L.noBank ? '' : ' disabled') + ' title="Needs bank details">Add to Sales request</button>' +
@@ -452,12 +455,50 @@ function tidRangeInputs() {
     '<button class="btn" data-action="tid-all-unpaid" style="margin-bottom:19px">All unpaid dates</button></div>';
 }
 
-/** Bank code: pick a known code or type a new one (the bank's code in the bulk file). */
-function bankSelect(bind, value) {
-  return '<input type="text" list="bankcodes" autocomplete="off" spellcheck="false" placeholder="Code" style="width:96px;text-transform:uppercase" ' +
-    'data-bind="' + bind + '" value="' + esc(value || '') + '">' +
-    '<datalist id="bankcodes">' + S.log.bankState.list.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist>';
+/** Bank: type or pick the bank's name (English or Arabic); the code for the bank file comes from the Swift list. */
+var WALLET_NAMES = ['Vodafone Cash', 'Etisalat Cash', 'Orange Cash', 'WE Pay', 'فودافون كاش', 'اتصالات كاش', 'اورنج كاش'];
+function bankNameOptions() {
+  var seen = {}, out = [];
+  var add = function (name, code) {
+    var k = E.normText(name);
+    if (!name || seen[k]) return;
+    seen[k] = 1; out.push('<option value="' + esc(name) + '" label="' + esc(code) + '">');
+  };
+  E.BANKS.forEach(function (b) { add(b[2], b[0]); add(b[3], b[0]); });
+  WALLET_NAMES.forEach(function (n) { add(n, 'MIDG'); });
+  return out.join('');
 }
+function bankNameInput(bind, value) {
+  return '<input type="text" list="banknames" autocomplete="off" spellcheck="false" dir="auto" placeholder="e.g. National Bank of Egypt, الأهلي, Vodafone Cash" ' +
+    'data-bind="' + bind + '" value="' + esc(value || '') + '">' +
+    '';
+}
+/** One list of bank names for every Bank field, kept in <body> so re-drawing a panel never drops it. */
+function ensureBankList() {
+  if (document.getElementById('banknames')) return;
+  var dl = document.createElement('datalist');
+  dl.id = 'banknames'; dl.innerHTML = bankNameOptions();
+  document.body.appendChild(dl);
+}
+/** What the tool reads the bank name as: code, full name, SWIFT. Or why it can't. */
+function bankHint(name) {
+  if (!String(name || '').trim()) return '';
+  var r = E.bankResolve(name, S.log.bankState), info = r.code ? E.bankInfo(r.code) : null;
+  if (r.code) {
+    return '<p class="small ok-text" style="margin:6px 0 0">Bank file code <b>' + esc(r.code) + '</b>' +
+      (info ? ': <span dir="auto">' + esc(info.en) + '</span> · SWIFT <span class="id">' + esc(info.swift) + '</span>' : '') + '</p>';
+  }
+  return '<p class="small neg" style="margin:6px 0 0">' + (r.matches.length > 1
+    ? 'More than one bank fits "' + esc(name) + '": ' + esc(r.matches.join(', ')) + '. Pick the full name from the list.'
+    : 'No bank called "' + esc(name) + '". Pick it from the list.') + '</p>';
+}
+function bankLabel(name, code) {
+  if (name && String(name).trim() && E.normText(name) !== E.normText(code)) return String(name).trim();
+  var info = E.bankInfo(code);
+  return info ? info.en : (code || '');
+}
+/** Bank on a blocked Sales line: a name or a code. */
+function bankSelect(bind, value) { return bankNameInput(bind, value); }
 
 function tidTrxList() {
   var t = S.tid;
@@ -510,7 +551,7 @@ function tidPay() {
     html: '<dl><dt>TID</dt><dd class="id">' + esc(t.tid) + '</dd><dt>Dates</dt><dd>' + esc(E.keyLabel(t.from)) + ' to ' + esc(E.keyLabel(t.to)) + '</dd>' +
       '<dt>Transactions</dt><dd>' + res.cnt + '</dd><dt>Amount</dt><dd>' + E.fmtC(res.finalC) + ' EGP</dd>' +
       '<dt>Payout date</dt><dd><span class="stamp sm">' + esc(E.payLabel(t.payKey)) + '</span></dd>' +
-      '<dt>Bank file</dt><dd>' + (L.noBank ? 'None (no bank details)' : esc(L.holder + ', ' + L.bankCode + ' ' + L.account)) + '</dd></dl>' +
+      '<dt>Bank file</dt><dd>' + (L.noBank ? 'None (no bank details)' : esc(L.holder + ', ' + L.bankName + ' (code ' + L.bankCode + '), account ' + L.account)) + '</dd></dl>' +
       (warn.length ? notesHtml(warn) : '') +
       '<p class="small muted">The tool writes "' + esc(E.payLabel(t.payKey)) + '" in Settleted for these ' + res.rowsToStamp.length +
       ' rows of RAW data and adds the payout to the Payout Log.</p>',
@@ -877,8 +918,8 @@ function viewImport() {
   if (im.error) h += '<div class="alert err" style="margin-top:12px;white-space:pre-line">' + esc(im.error) + '</div>';
   if (im.plan) {
     var p = im.plan, have = {};
-    S.raw.recs.forEach(function (r) { have[r.trx] = 1; });
-    var fresh = p.rows.filter(function (x) { return !have[x.trx]; });
+    S.raw.recs.forEach(function (r) { var k = E.trxKey(r.trx); if (k) have[k] = 1; });
+    var fresh = p.rows.filter(function (x) { return !have[E.trxKey(x.trx)]; });
     var minK = 0, maxK = 0, tids = {};
     fresh.forEach(function (x) { if (!minK || x.dk < minK) minK = x.dk; if (x.dk > maxK) maxK = x.dk; tids[x.tid] = 1; });
     var lastPaid = 0;
@@ -894,6 +935,7 @@ function viewImport() {
       '<dt>New transactions</dt><dd><b>' + fresh.length + '</b>' + (fresh.length ? ', ' + esc(E.keyLabel(minK)) + ' to ' + esc(E.keyLabel(maxK)) + ', ' + plural(Object.keys(tids).length, 'TID') : '') + '</dd>' +
       '<dt>Already in RAW data</dt><dd>' + (p.rows.length - fresh.length) + ' (skipped)</dd>' +
       (p.dupInside ? '<dt>Repeated inside the file</dt><dd>' + p.dupInside + ' (skipped)</dd>' : '') +
+      (S.raw.dupTrx ? '<dt>Duplicates already in RAW data</dt><dd class="neg">' + plural(S.raw.dupTrx, 'TRX ID') + ' on more than one row (' + S.raw.dupRows + ' extra rows). They are counted once; see Data check to clean them.</dd>' : '') +
       '<dt>Dates read as</dt><dd>' + (p.order === 'DMY' ? 'day/month/year' : 'month/day/year') + (p.ambiguous ? ' <b class="neg">(the file does not prove it: check the dates above)</b>' : '') + '</dd>' +
       (p.unmatched.length ? '<dt>Columns not kept</dt><dd><details><summary>' + plural(p.unmatched.length, 'column') + ' of the export are not in RAW data (card fees, BNPL details and so on)</summary>' + esc(p.unmatched.join(', ')) + '</details></dd>' : '') + '</dl>' +
       '<div class="row" style="margin-top:12px"><button class="btn primary" data-action="import-go"' + (fresh.length ? '' : ' disabled') + '>Add ' +
@@ -912,8 +954,17 @@ function importGo() {
       setData(raw, S.log);
       done();
       S.imp.plan = null;
+      var chk = out.check || { dup: [], missing: 0 };
+      if (chk.dup.length || chk.missing) {
+        S.imp.result = null;
+        renderView();
+        modal({ title: 'Check RAW data now', html: '<div class="alert err">' +
+          (chk.dup.length ? esc(chk.dup.length + ' new transaction(s) are now on more than one row: ' + chk.dup.slice(0, 5).join('; ')) + '. Someone may have pasted at the same time. Delete the extra rows before any payout.<br>' : '') +
+          (chk.missing ? esc(chk.missing + ' transaction(s) are not in RAW data after writing. Press Reload and import the file again.') : '') + '</div>', ok: 'OK', cancel: false });
+        return;
+      }
       S.imp.result = out.added ? 'Added ' + plural(out.added, 'transaction') + ' to RAW data (rows ' + out.start + ' to ' + out.end + ').' +
-        (out.skipped ? ' ' + out.skipped + ' were already there.' : '') : 'Nothing added: all of them are already in RAW data.';
+        (out.skipped ? ' ' + out.skipped + ' were already there.' : '') + ' Checked after writing: every TRX ID is on one row only.' : 'Nothing added: all of them are already in RAW data.';
       refreshRail();
       renderView();
     });
@@ -1321,7 +1372,7 @@ root.addEventListener('click', function (e) {
     case 'tid-to-batch': {
       var L = tidLine();
       L.row = (S.batch.lines.reduce(function (m, l) { return Math.max(m, l.row || 0); }, 0)) + 1;
-      L.daysText = E.keyLabel(L.from) + ' to ' + E.keyLabel(L.to); L.manualDates = false; L.adjText = S.tid.adjText; L.bankName = L.bankCode;
+      L.daysText = E.keyLabel(L.from) + ' to ' + E.keyLabel(L.to); L.manualDates = false; L.adjText = S.tid.adjText; L.bankName = L.bankName || L.bankCode;
       L.salesAmtC = null; delete L.noBank;
       S.batch.lines.push(L); S.batch.source = S.batch.source || 'Lines added from Settle a TID';
       recomputeBatch(); saveDraft(); toast('Added TID ' + L.tid + ' to the Sales request.'); go('batch'); break;
@@ -1413,7 +1464,12 @@ root.addEventListener('change', function (e) {
   }
   if (p[0] === 'tid') {
     if (p[1] === 'from' || p[1] === 'to' || p[1] === 'payKey') S.tid[p[1]] = dk;
-    else if (p[1] === 'bankCode') S.tid.bankCode = v.trim().toUpperCase();
+    else if (p[1] === 'bankName') {
+      S.tid.bankName = v.trim();
+      S.tid.bankCode = E.bankResolve(v, S.log.bankState).code;
+      var hint = $('#tid-bank-hint');
+      if (hint) hint.innerHTML = bankHint(S.tid.bankName);
+    }
     else S.tid[p[1]] = v;
     if (S.tid.from && S.tid.to && S.tid.from > S.tid.to) { var x = S.tid.from; S.tid.from = S.tid.to; S.tid.to = x; }
     S.tid.pick = false; S.tid.alert = null;
@@ -1432,7 +1488,12 @@ root.addEventListener('change', function (e) {
     } else if (p[1] === 'adj') { L.adjText = v; var adj = parseAdj(v); L.adjC = adj.c; L.adjInvalid = adj.bad; }
     else if (p[1] === 'reason') L.adjReason = v.trim();
     else if (p[1] === 'bankCode' && v.trim()) {
-      v = v.trim().toUpperCase();
+      var rb = E.bankResolve(v, S.log.bankState);
+      if (!rb.code) {
+        toast(rb.matches.length > 1 ? 'More than one bank fits "' + v.trim() + '": ' + rb.matches.join(', ') + '. Pick the full name.' : 'No bank called "' + v.trim() + '". Pick it from the list.', true);
+        el.value = ''; return;
+      }
+      v = rb.code;
       L.bankCode = v;
       if (L.bankName && !S.demo) {
         modal({ title: 'Remember this bank?', html: '<p>Use code <b>' + esc(v) + '</b> every time Sales writes "<span dir="auto">' + esc(L.bankName) + '</span>"? It is saved in the Banks tab of the Payout Log.</p>', ok: 'Remember' })

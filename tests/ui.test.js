@@ -106,6 +106,41 @@ server.listen(0, async function () {
     assert.strictEqual(JSON.stringify(f2), JSON.stringify(f));
     ok('Finance breakdown from Payouts is the same file');
 
+    // Settle a TID: the bank is typed by name; the code comes from the Swift list
+    var c2 = await browser.newContext({ viewport: { width: 1360, height: 900 }, acceptDownloads: true });
+    var p2 = await c2.newPage();
+    p2.on('pageerror', function (e) { errors.push(e.message); });
+    await p2.goto(url);
+    await p2.waitForSelector('tr.click');
+    await p2.click('tr.click');
+    await p2.waitForSelector('[data-bind="tid.bankName"]', { state: 'attached' });
+    var tidNow = await p2.evaluate(function () { return document.querySelector('#tid-input').value; });
+    await p2.evaluate(function () { document.querySelector('details.more-box').open = true; });
+    var setField = async function (bind, v) { await p2.fill('[data-bind="' + bind + '"]', v); await p2.press('[data-bind="' + bind + '"]', 'Tab'); };
+    await setField('tid.holder', 'Test Holder');
+    await setField('tid.account', '1485010284738200019');
+    await setField('tid.bankName', 'Abu Dhabi');
+    assert.ok(/More than one bank fits/.test(await p2.textContent('#tid-bank-hint')));
+    assert.ok(await p2.isDisabled('[data-action="tid-pay"]'), 'Mark paid is off while the bank is not clear');
+    await setField('tid.bankName', 'الأهلي');
+    var hint = await p2.textContent('#tid-bank-hint');
+    assert.ok(/NBE/.test(hint) && /NBEGEGCXXXX/.test(hint), hint);
+    assert.ok(await p2.evaluate(function () { return document.querySelectorAll('#banknames option').length > 80; }), 'bank name list');
+    await p2.click('[data-action="tid-pay"]');
+    await p2.waitForSelector('.modal');
+    assert.ok(/الأهلي \(code NBE\)/.test(await p2.textContent('.modal')));
+    var got2 = [];
+    p2.on('download', function (d) { got2.push(d); });
+    await p2.click('.modal .foot .btn.primary');
+    for (var w2 = 0; w2 < 60 && !got2.length; w2++) await p2.waitForTimeout(100);
+    var bf = path.join(dir, got2[0].suggestedFilename()); await got2[0].saveAs(bf);
+    var br = sheet(bf);
+    assert.strictEqual(br.length, 2);
+    assert.strictEqual(br[1][3], 'Test Holder'); assert.strictEqual(String(br[1][4]), '1485010284738200019');
+    assert.strictEqual(br[1][5], 'NBE'); assert.strictEqual(String(br[1][9]), tidNow);
+    ok('Settle a TID: bank typed as "الأهلي" goes in the bank file as NBE, comment = TID ' + tidNow + '; "Abu Dhabi" (two banks) blocks Mark paid');
+    await c2.close();
+
     await pg.setViewportSize({ width: 412, height: 900 });
     for (var v of ['tid', 'batch', 'payouts', 'import']) {
       await pg.click('[data-action="go"][data-view="' + v + '"]');
