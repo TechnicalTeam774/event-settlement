@@ -939,9 +939,52 @@ function viewImport() {
       '<dt>Dates read as</dt><dd>' + (p.order === 'DMY' ? 'day/month/year' : 'month/day/year') + (p.ambiguous ? ' <b class="neg">(the file does not prove it: check the dates above)</b>' : '') + '</dd>' +
       (p.unmatched.length ? '<dt>Columns not kept</dt><dd><details><summary>' + plural(p.unmatched.length, 'column') + ' of the export are not in RAW data (card fees, BNPL details and so on)</summary>' + esc(p.unmatched.join(', ')) + '</details></dd>' : '') + '</dl>' +
       '<div class="row" style="margin-top:12px"><button class="btn primary" data-action="import-go"' + (fresh.length ? '' : ' disabled') + '>Add ' +
-      plural(fresh.length, 'transaction') + ' to RAW data</button></div>';
+      plural(fresh.length, 'transaction') + ' to RAW data</button></div>' + rateFillHtml(p);
   }
   return h + '</div>';
+}
+
+/** Rows of this file already in RAW data whose Rate % or VAT is empty: offer to fill them from the file. */
+function rateFillPlan(p) {
+  return E.planRateFill(S.raw.recs.map(function (x) {
+    return { row: x.row, trx: x.trx, rate: x.rate, vat: x.vat, amount: x.amount, settle: Math.abs(x.amtC) / 100 };
+  }), p);
+}
+function rateFillHtml(p) {
+  var f = rateFillPlan(p);
+  if (!f.fill.length && !f.skip.length) return '';
+  var rows = f.fill.map(function (x) { return x.row; });
+  return '<div class="panel" style="margin-top:16px"><h2>Rate % and VAT on rows already in RAW data</h2>' +
+    '<p class="sub">From the file: Rate % = "PCC Selling Rate", VAT = "PCC Vat". Only empty cells are written; amounts, Settlement Amount and Settleted are not touched. ' +
+    'A row is used only when amount - Rate % - VAT = its Settlement Amount in the sheet.</p>' +
+    '<dl class="small" style="display:grid;grid-template-columns:auto 1fr;gap:4px 16px">' +
+    '<dt>Can be filled</dt><dd><b>' + f.fill.length + '</b>' + (rows.length ? ' (rows ' + rows[0] + ' to ' + rows[rows.length - 1] + ')' : '') + '</dd>' +
+    (f.done ? '<dt>Already filled</dt><dd>' + f.done + '</dd>' : '') +
+    (f.skip.length ? '<dt>Left as they are</dt><dd class="neg">' + f.skip.length + '<details><summary>Why</summary><ul>' +
+      f.skip.slice(0, 30).map(function (x) { return '<li>' + esc(x.trx + ': ' + x.why) + '</li>'; }).join('') + (f.skip.length > 30 ? '<li>... and ' + (f.skip.length - 30) + ' more</li>' : '') + '</ul></details></dd>' : '') +
+    '</dl><div class="row" style="margin-top:12px"><button class="btn" data-action="import-fill"' + (f.fill.length ? '' : ' disabled') + '>Fill Rate % and VAT on ' + plural(f.fill.length, 'row') + '</button></div></div>';
+}
+function importFill() {
+  var p = S.imp.plan;
+  if (!p || !sessionOk()) return;
+  var f = rateFillPlan(p);
+  if (!f.fill.length) return;
+  modal({ title: 'Fill Rate % and VAT?', html: '<p>The tool writes Rate % and VAT from <b>' + esc(S.imp.name) + '</b> into the empty cells of <b>' + f.fill.length +
+    '</b> rows of RAW data. Nothing else changes. Each row is read again right before writing.</p>', ok: 'Fill' }).then(function (yes) {
+    if (!yes) return;
+    busy('Starting');
+    S.store.fillRates(p, busyStep).then(function (out) {
+      return S.store.loadRaw(busyStep).then(function (raw) {
+        setData(raw, S.log); done();
+        if (out.bad.length) {
+          modal({ title: 'Check RAW data now', html: '<div class="alert err">' + esc(out.bad.length + ' row(s) do not show what was written: ' + out.bad.slice(0, 5).join('; ')) + '</div>', ok: 'OK', cancel: false });
+        }
+        S.imp.result = 'Rate % and VAT written on ' + plural(out.written, 'row') + ' and checked after writing.' +
+          (out.skip.length ? ' ' + out.skip.length + ' left as they are (see the list).' : '');
+        renderView();
+      });
+    }).catch(function (e) { done(); modal({ title: 'Nothing was written', html: '<div class="alert err">' + esc(e.message) + '</div>', ok: 'OK', cancel: false }); });
+  });
 }
 
 function importGo() {
@@ -1418,6 +1461,7 @@ root.addEventListener('click', function (e) {
     case 'payout-undo': payoutUndo(el.getAttribute('data-batch')); break;
     case 'payout-breakdown': payoutBreakdown(el.getAttribute('data-batch')); break;
     case 'import-go': importGo(); break;
+    case 'import-fill': importFill(); break;
     case 'fix-dates': fixDates(); break;
     case 'check-export': checkExport(); break;
     case 'copy-link':
