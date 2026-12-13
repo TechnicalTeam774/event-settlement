@@ -53,12 +53,12 @@ After a push, check the live site: the SHA-256 of `js/app.js` at technicalteam77
 
 | Page | Use |
 | --- | --- |
-| Settle a TID | Pick a TID, see every day paid or unpaid, choose dates, mark paid on a payout date |
+| Settle a TID | Pick a TID, see every day paid or unpaid, choose dates, type the bank by name (English or Arabic: the code comes from the Swift list), mark paid on a payout date |
 | Sales request | Open the Sales file, check every line, download draft files, then Settle (mark paid, bank file, Finance breakdown) |
 | Search | Find any transaction by TID, TRX ID, card digits, auth ID, amount or date |
 | Unpaid | Unpaid money per TID |
 | Payouts | Every payout made with the tool: bank file again, breakdown, undo |
-| Import | Add the Kashier transactions export as it comes from the portal: RAW data columns only, Approved PAYMENT/REFUND only, oldest first, no duplicates |
+| Import | Add the Kashier transactions export as it comes from the portal: RAW data columns only, Approved PAYMENT/REFUND only, oldest first, no duplicates (TRX ID checked again right before writing and once more after) |
 | Data check | Unpaid rows with swapped dates, duplicates, missing dates |
 
 ## Setup

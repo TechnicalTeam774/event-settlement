@@ -127,4 +127,87 @@ t('xlsx writer: a real zip with the yellow fill and text columns', function () {
   assert.ok(s.indexOf('A &amp; B') > 0);
 });
 
-console.log(n + ' engine checks passed');
+
+t('bank name -> bank file code: English, Arabic, wallets, codes; two banks that fit give no code', function () {
+  var st = E.bankState(E.BANK_SEED);
+  var want = { 'National Bank of Egypt': 'NBE', 'البنك الأهلي المصري': 'NBE', 'الاهلي': 'NBE', 'NBE': 'NBE', 'Banque Misr': 'MISR', 'بنك مصر': 'MISR',
+    'التجاري الدولي': 'CIB', 'Vodafone Cash': 'MIDG', 'اورنج كاش': 'MIDG', 'Alex Bank': 'BOA', 'MDIGEGCXXXX': 'MIDG' };
+  Object.keys(want).forEach(function (k) { assert.strictEqual(E.bankResolve(k, st).code, want[k], k); });
+  var amb = E.bankResolve('Abu Dhabi', st);
+  assert.strictEqual(amb.code, ''); assert.deepStrictEqual(amb.matches, ['ADCB', 'ADIB']);
+  assert.strictEqual(E.bankResolve('xyz bank', st).code, '');
+  assert.strictEqual(E.bankInfo('NBE').swift, 'NBEGEGCXXXX');
+});
+
+t('TRX ID key ignores spaces, a leading apostrophe and letter case', function () {
+  assert.strictEqual(E.trxKey(" 'tx-1000 005 "), 'TX-1000005');
+  var grid = [EXPORT_HEAD,
+    ex('TX-2000001', 'PAYMENT', 'Approved', '05/12/2026', '10:00:00', 100, 98.5, '111'),
+    ex(' tx-2000001', 'PAYMENT', 'Approved', '05/12/2026', '10:00:00', 100, 98.5, '111')];
+  var p = E.planImport(grid, RH, 20261211);
+  assert.strictEqual(p.rows.length, 1); assert.strictEqual(p.dupInside, 1);
+});
+
+var asyncTests = [];
+function ta(name, fn) { asyncTests.push([name, fn]); }
+
+function demoStore() {
+  var SH = require('../js/sheets.js');
+  var fake = new FK.FakeSheets({ user: 'you@example.com' });
+  var books = FK.demoBooks(E, 20261211, { seed: 7 });
+  fake.addBook('raw', books.raw); fake.addBook('log', books.log);
+  var client = new SH.SheetsClient({ fetch: fake.fetch, getToken: function () { return 't'; } });
+  return { fake: fake, store: new SH.Store(client, { sheetId: 'raw', logId: 'log', rawTab: 'RAW data' }, function () { return 'you@example.com'; }) };
+}
+function trxCount(fake, trx) {
+  var sh = fake.books.raw.sheets[0], c = FK.RAW_HEADER.indexOf('TRX ID'), n = 0;
+  sh.cells.forEach(function (row) { if (row && row[c] && E.trxKey(row[c].v) === E.trxKey(trx)) n++; });
+  return n;
+}
+
+ta('Import never adds a TRX ID that RAW data has, even written differently, and checks after writing', function () {
+  var d = demoStore();
+  return d.store.loadRaw().then(function (raw) {
+    var old = raw.recs[3].trx;
+    var grid = [EXPORT_HEAD,
+      ex(' ' + old.toLowerCase(), 'PAYMENT', 'Approved', '10/12/2026', '10:00:00', 100, 98.5, '111'),
+      ex('TX-9900001', 'PAYMENT', 'Approved', '10/12/2026', '11:00:00', 100, 98.5, '111'),
+      ex('TX-9900001', 'PAYMENT', 'Approved', '10/12/2026', '11:00:00', 100, 98.5, '111'),
+      ex('TX-9900002', 'REFUND', 'Approved', '10/12/2026', '12:00:00', 10, 9.85, '111')];
+    var p = E.planImport(grid, RH, 20261211);
+    return d.store.importRows(p).then(function (out) {
+      assert.strictEqual(out.added, 2);
+      assert.deepStrictEqual(out.check, { dup: [], missing: 0 });
+      assert.strictEqual(trxCount(d.fake, old), 1);
+      assert.strictEqual(trxCount(d.fake, 'TX-9900001'), 1);
+      return d.store.importRows(p);
+    }).then(function (again) {
+      assert.strictEqual(again.added, 0, 'importing the same file twice adds nothing');
+      assert.strictEqual(trxCount(d.fake, 'TX-9900002'), 1);
+    });
+  });
+});
+
+ta('Import stops and writes nothing when someone pastes the same TRX ID while it runs', function () {
+  var d = demoStore(), sh = d.fake.books.raw.sheets[0], c = FK.RAW_HEADER.indexOf('TRX ID');
+  var realFetch = d.fake.fetch, pasted = false;
+  d.store.client.fetch = function (url, init) {
+    var m = /ranges='RAW data'!A(\d+):[A-Z]+\d+&ranges='RAW data'!A\d+:[A-Z]+\d+&/.exec(decodeURIComponent(url));
+    if (!pasted && m && +m[1] > 2) {   // the tool is checking that its target rows are empty: it has read RAW data already
+      pasted = true;   // someone pastes TX-9900003 further down, after the tool read RAW data
+      var r = sh.cells.length + 40; sh.cells[r] = []; sh.cells[r][c] = { v: 'TX-9900003' };
+    }
+    return realFetch(url, init);
+  };
+  var grid = [EXPORT_HEAD, ex('TX-9900003', 'PAYMENT', 'Approved', '10/12/2026', '10:00:00', 100, 98.5, '111')];
+  var before = sh.cells.length;
+  return d.store.importRows(E.planImport(grid, RH, 20261211)).then(function () { throw new Error('should stop'); }, function (e) {
+    assert.ok(pasted, 'the paste was simulated');
+    assert.ok(/added to RAW data by someone else/.test(e.message), e.message);
+    assert.strictEqual(trxCount(d.fake, 'TX-9900003'), 1);
+  });
+});
+
+asyncTests.reduce(function (p, x) {
+  return p.then(function () { return x[1](); }).then(function () { n++; console.log('ok  ' + x[0]); });
+}, Promise.resolve()).then(function () { console.log(n + ' engine checks passed'); }, function (e) { console.error('FAIL', e && e.stack || e); process.exitCode = 1; });

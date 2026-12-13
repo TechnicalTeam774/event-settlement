@@ -585,9 +585,10 @@ Store.prototype.importRows = function (plan, onStep) {
     return self.loadRaw(step).then(function (r) {
       raw = r;
       var have = {};
-      raw.recs.forEach(function (x) { if (x.trx) have[x.trx] = 1; });
-      rows = plan.rows.filter(function (x) { return !have[x.trx]; });
+      raw.recs.forEach(function (x) { var k = E.trxKey(x.trx); if (k) have[k] = 1; });
+      rows = plan.rows.filter(function (x) { return !have[E.trxKey(x.trx)]; });
       if (!rows.length) return null;
+      if (!raw.hm['trx id']) throw new Error('RAW data has no "TRX ID" column. Nothing was added.');
       start = raw.lastRow + 1; end = start + rows.length - 1;
       lastCol = E.colLetter(raw.header.length);
       var grow = end > raw.rowCount ? self.client.batchUpdate(c.sheetId, [{ appendDimension: { sheetId: raw.gid, dimension: 'ROWS', length: end - raw.rowCount + 100 } }]) : Promise.resolve();
@@ -598,9 +599,19 @@ Store.prototype.importRows = function (plan, onStep) {
           if (target.some(function (row) { return row.some(function (v) { return v !== '' && v !== null; }); })) {
             throw new Error('Rows ' + start + ' to ' + end + ' of RAW data are not empty. Someone may be pasting right now. Nothing was added.');
           }
-          var from = Math.max(2, raw.lastRow - 19);
-          return self.client.batchGet(c.sheetId, [quoteTab(tab) + '!A' + from + ':' + lastCol + raw.lastRow], { render: 'FORMULA' })
-            .then(function (fv) { return { from: from, rows: (fv[0] && fv[0].values) || [] }; });
+          // second look at every TRX ID in the sheet right before writing: someone may have pasted since it was loaded
+          var tc = E.colLetter(raw.hm['trx id']);
+          return self.client.batchGet(c.sheetId, [quoteTab(tab) + '!' + tc + '2:' + tc], { major: 'COLUMNS' }).then(function (tv) {
+            var col = (tv[0] && tv[0].values && tv[0].values[0]) || [], now = {};
+            col.forEach(function (v) { var k = E.trxKey(v); if (k) now[k] = 1; });
+            var again = rows.filter(function (x) { return now[E.trxKey(x.trx)]; });
+            if (again.length) {
+              throw new Error(again.length + ' of these transactions were added to RAW data by someone else just now (for example ' + again[0].trx + '). Nothing was added. Press Reload, then import again.');
+            }
+            var from = Math.max(2, raw.lastRow - 19);
+            return self.client.batchGet(c.sheetId, [quoteTab(tab) + '!A' + from + ':' + lastCol + raw.lastRow], { render: 'FORMULA' })
+              .then(function (fv) { return { from: from, rows: (fv[0] && fv[0].values) || [] }; });
+          });
         });
       }).then(function (fr) {
         // formula columns: the newest of the last 20 rows that has a formula in that column
@@ -637,7 +648,21 @@ Store.prototype.importRows = function (plan, onStep) {
       });
     }).then(function (copied) {
       if (copied === null) return { added: 0, skipped: plan.rows.length };
-      return { added: rows.length, start: start, end: end, skipped: plan.rows.length - rows.length, formulaCols: copied };
+      // check after writing: each new TRX ID is in RAW data exactly once
+      step('Checking RAW data for duplicates');
+      var tc = E.colLetter(raw.hm['trx id']);
+      return self.client.batchGet(c.sheetId, [quoteTab(tab) + '!' + tc + '2:' + tc], { major: 'COLUMNS' }).then(function (tv) {
+        var col = (tv[0] && tv[0].values && tv[0].values[0]) || [], at = {};
+        col.forEach(function (v, i) { var k = E.trxKey(v); if (k) (at[k] = at[k] || []).push(i + 2); });
+        var dup = [], missing = 0;
+        rows.forEach(function (x) {
+          var w = at[E.trxKey(x.trx)] || [];
+          if (!w.length) missing++;
+          else if (w.length > 1) dup.push(x.trx + ' (rows ' + w.join(', ') + ')');
+        });
+        return { added: rows.length, start: start, end: end, skipped: plan.rows.length - rows.length, formulaCols: copied,
+          check: { dup: dup, missing: missing } };
+      });
     });
   });
 };
