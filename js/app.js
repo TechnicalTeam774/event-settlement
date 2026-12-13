@@ -895,7 +895,7 @@ function payoutUndo(batchId) {
         done();
         refreshRail();
         renderView();
-        var msg = 'Undone: ' + plural(rv.trx, 'transaction') + ' back to unpaid.';
+        var msg = 'Undone: ' + plural(rv.trx, 'transaction') + ' back to unpaid.' + (rv.never ? ' ' + plural(rv.never, 'transaction') + ' had never been marked paid (the payout stopped before that); the log now says so.' : '');
         if (rv.skipped.length) {
           modal({ title: 'Some rows were left as they are', html: '<p>' + esc(msg) + '</p><ul class="small">' +
             rv.skipped.slice(0, 20).map(function (s) { return '<li>' + esc(s.why) + '</li>'; }).join('') + '</ul>', ok: 'OK', cancel: false });

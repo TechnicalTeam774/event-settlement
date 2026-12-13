@@ -182,6 +182,7 @@ function friendly(status, msg) {
 function SheetsClient(opts) {
   this.fetch = opts.fetch || root.fetch.bind(root);
   this.getToken = opts.getToken;
+  this.rangeChars = opts.rangeChars || 5000;   // characters of ranges per batchGet URL
   this.base = 'https://sheets.googleapis.com/v4/spreadsheets/';
 }
 SheetsClient.prototype.call = function (method, path, query, body, attempt) {
@@ -219,12 +220,32 @@ SheetsClient.prototype.meta = function (id) {
     fields: 'spreadsheetId,properties.title,sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))'
   });
 };
+/**
+ * Many ranges go in the URL, and Google refuses a URL longer than a few thousand characters with a bare network
+ * error ("No connection"). So the ranges are sent in groups that keep each URL short, one group after another.
+ */
 SheetsClient.prototype.batchGet = function (id, ranges, o) {
   o = o || {};
-  return this.call('GET', encodeURIComponent(id) + '/values:batchGet', {
-    ranges: ranges, majorDimension: o.major || 'ROWS', valueRenderOption: o.render || 'UNFORMATTED_VALUE',
-    dateTimeRenderOption: 'SERIAL_NUMBER'
-  }).then(function (j) { return j.valueRanges || []; });
+  var self = this, groups = [], cur = [], len = 0, LIMIT = this.rangeChars;
+  ranges.forEach(function (r) {
+    var n = encodeURIComponent(r).length + 8;
+    if (cur.length && len + n > LIMIT) { groups.push(cur); cur = []; len = 0; }
+    cur.push(r); len += n;
+  });
+  if (cur.length || !groups.length) groups.push(cur);
+  var out = [];
+  return groups.reduce(function (p, g) {
+    return p.then(function () {
+      return self.call('GET', encodeURIComponent(id) + '/values:batchGet', {
+        ranges: g, majorDimension: o.major || 'ROWS', valueRenderOption: o.render || 'UNFORMATTED_VALUE',
+        dateTimeRenderOption: 'SERIAL_NUMBER'
+      }).then(function (j) {
+        var v = j.valueRanges || [];
+        if (v.length !== g.length) throw new Error('Google returned ' + v.length + ' of ' + g.length + ' ranges. Nothing was changed after this point.');
+        out = out.concat(v);
+      });
+    });
+  }, Promise.resolve()).then(function () { return out; });
 };
 SheetsClient.prototype.update = function (id, data, input) {
   return this.call('POST', encodeURIComponent(id) + '/values:batchUpdate', null, { valueInputOption: input || 'RAW', data: data });
@@ -531,12 +552,13 @@ Store.prototype.reverse = function (batchId, tids, reason, onStep) {
         return at;
       });
     }).then(function (at) {
-      var ok = [], skipped = [];
+      var ok = [], skipped = [], never = [];
       items.forEach(function (x) {
         var cur = at[x.row];
         if (!cur || cur.trx !== x.trx || cur.tid !== x.tid) skipped.push({ item: x, why: 'Row ' + x.row + ' no longer holds ' + x.trx + ' (rows moved?)' });
-        else if (cur.aa !== x.label) skipped.push({ item: x, why: 'Row ' + x.row + ' Settleted is "' + cur.aa + '", not "' + x.label + '"' });
-        else ok.push(x);
+        else if (cur.aa === x.label) ok.push(x);
+        else if (cur.aa === '' || cur.aa === '0') never.push(x);   // the payout stopped before marking this row: it is unpaid already
+        else skipped.push({ item: x, why: 'Row ' + x.row + ' Settleted is "' + cur.aa + '", not "' + x.label + '"' });
       });
       step('Setting ' + ok.length + ' transactions back to unpaid');
       var col = E.colLetter(hm.settleted);
@@ -549,7 +571,7 @@ Store.prototype.reverse = function (batchId, tids, reason, onStep) {
         .then(function (extra) { return self.client.update(c.sheetId, data.concat(extra), 'RAW'); }) : Promise.resolve();
       return p1.then(function () {
         var who = self.user(), when = nowLabel(), logData = [];
-        E.rowRuns(ok.map(function (x) { return x.logRow; })).forEach(function (run) {
+        E.rowRuns(ok.concat(never).map(function (x) { return x.logRow; })).forEach(function (run) {
           var vals = [];
           for (var i = run.start; i <= run.end; i++) vals.push(['REVERSED']);
           logData.push({ range: 'Transactions!I' + run.start + ':I' + run.end, values: vals });
@@ -557,11 +579,13 @@ Store.prototype.reverse = function (batchId, tids, reason, onStep) {
         lines.forEach(function (p) {
           var n = ok.filter(function (x) { return x.logRow >= p.trxFrom && x.logRow <= p.trxTo; }).length;
           logData.push({ range: 'Payouts!U' + p.row, values: [['REVERSED']] });
-          logData.push({ range: 'Payouts!W' + p.row + ':Y' + p.row, values: [[who, when, reason + ' (' + n + ' trx back to unpaid)']] });
+          var nv = never.filter(function (x) { return x.logRow >= p.trxFrom && x.logRow <= p.trxTo; }).length;
+          logData.push({ range: 'Payouts!W' + p.row + ':Y' + p.row, values: [[who, when, reason + ' (' + n + ' trx back to unpaid' +
+            (nv ? ', ' + nv + ' were never marked paid' : '') + ')']] });
         });
         return self.client.update(c.logId, logData, 'RAW');
       }).then(function () {
-        return { lines: lines.length, trx: ok.length, skipped: skipped };
+        return { lines: lines.length, trx: ok.length, never: never.length, skipped: skipped };
       });
     });
   });
