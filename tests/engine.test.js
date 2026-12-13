@@ -208,6 +208,43 @@ ta('Import stops and writes nothing when someone pastes the same TRX ID while it
   });
 });
 
+t('Kashier fee columns go to Rate % and VAT on import', function () {
+  var head = EXPORT_HEAD.concat(['PCC Selling Rate', 'PCC Vat']);
+  var p = E.planImport([head, ex('TX-3000001', 'PAYMENT', 'Approved', '05/12/2026', '10:00:00', 1350, 1326.91, '111').concat([1.5, 2.84])], RH, 20261211);
+  assert.strictEqual(p.rows[0].values[RH.indexOf('rate %')], 1.5);
+  assert.strictEqual(p.rows[0].values[RH.indexOf('vat')], 2.84);
+  assert.strictEqual(p.unmatched.indexOf('PCC Selling Rate'), -1);
+});
+
+ta('Fill Rate % and VAT: only empty cells, only rows whose amounts tie, checked after writing', function () {
+  var d = demoStore(), sh = d.fake.books.raw.sheets[0], H = FK.RAW_HEADER;
+  var cT = H.indexOf('TRX ID'), cR = H.indexOf('Rate %'), cV = H.indexOf('VAT'), cA = H.indexOf('amount'), cS = H.indexOf('Settlement Amount');
+  var head = EXPORT_HEAD.concat(['PCC Selling Rate', 'PCC Vat']), grid = [head], picked = [];
+  for (var r = 1; r < sh.cells.length && picked.length < 6; r++) {
+    var row = sh.cells[r];
+    if (!row || !row[cT] || !/^TX-/.test(row[cT].v) || !row[cV]) continue;
+    picked.push({ r: r, trx: row[cT].v, rate: row[cR].v, vat: row[cV].v });
+  }
+  // rows 0-3 lose Rate % and VAT; row 4 keeps them; row 5 loses them but the file has a wrong VAT (does not tie)
+  picked.forEach(function (x, i) { if (i !== 4) { delete sh.cells[x.r][cR]; delete sh.cells[x.r][cV]; } });
+  picked.forEach(function (x, i) {
+    grid.push(ex(x.trx, 'PAYMENT', 'Approved', '05/12/2026', '10:00:00', 1, 1, '111').concat([x.rate, i === 5 ? x.vat + 1 : x.vat]));
+  });
+  var before = JSON.stringify(sh.cells.map(function (row) { return row && [row[cA], row[cS], row[H.indexOf('Settleted')]]; }));
+  return d.store.fillRates(E.planImport(grid, RH, 20261211)).then(function (out) {
+    assert.strictEqual(out.written, 4); assert.strictEqual(out.done, 1); assert.strictEqual(out.skip.length, 1);
+    assert.ok(/not the Settlement Amount/.test(out.skip[0].why), out.skip[0].why);
+    assert.deepStrictEqual(out.bad, []);
+    picked.forEach(function (x, i) {
+      var row = sh.cells[x.r];
+      if (i < 5) { assert.strictEqual(row[cR].v, x.rate); assert.strictEqual(row[cV].v, x.vat); }
+      else assert.ok(!row[cR] && !row[cV], 'the row that does not tie stays empty');
+    });
+    assert.strictEqual(JSON.stringify(sh.cells.map(function (row) { return row && [row[cA], row[cS], row[H.indexOf('Settleted')]]; })), before, 'amounts and Settleted untouched');
+    return d.store.fillRates(E.planImport(grid, RH, 20261211));
+  }).then(function (again) { assert.strictEqual(again.written, 0, 'second run writes nothing'); });
+});
+
 asyncTests.reduce(function (p, x) {
   return p.then(function () { return x[1](); }).then(function () { n++; console.log('ok  ' + x[0]); });
 }, Promise.resolve()).then(function () { console.log(n + ' engine checks passed'); }, function (e) { console.error('FAIL', e && e.stack || e); process.exitCode = 1; });

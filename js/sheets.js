@@ -667,6 +667,52 @@ Store.prototype.importRows = function (plan, onStep) {
   });
 };
 
+/* ---------- Fill Rate % and VAT on rows already in RAW data ---------- */
+/** Writes only empty Rate % / VAT cells, on rows found by TRX ID, after a fresh read. Checks the cells after writing. */
+Store.prototype.fillRates = function (plan, onStep) {
+  var self = this, c = this.cfg, step = onStep || function () {}, tab = c.rawTab || 'RAW data';
+  return this.withLock('Fill Rate % and VAT', function () {
+    var raw, res, cR, cV;
+    return self.loadRaw(step).then(function (r) {
+      raw = r;
+      if (!raw.hm['rate %'] || !raw.hm['vat']) throw new Error('RAW data has no "Rate %" or "VAT" column. Nothing was written.');
+      cR = E.colLetter(raw.hm['rate %']); cV = E.colLetter(raw.hm['vat']);
+      res = E.planRateFill(raw.recs.map(function (x) {
+        return { row: x.row, trx: x.trx, rate: x.rate, vat: x.vat, amount: x.amount, settle: Math.abs(x.amtC) / 100 };
+      }), plan);
+      if (!res.fill.length) return null;
+      var data = [];
+      var add = function (col, key, flag) {
+        var rows = res.fill.filter(function (f) { return f[flag]; });
+        var byRow = {};
+        rows.forEach(function (f) { byRow[f.row] = f[key]; });
+        E.rowRuns(rows.map(function (f) { return f.row; })).forEach(function (run) {
+          var vals = [];
+          for (var q = run.start; q <= run.end; q++) vals.push([byRow[q]]);
+          data.push({ range: quoteTab(tab) + '!' + col + run.start + ':' + col + run.end, values: vals });
+        });
+      };
+      add(cR, 'rate', 'setRate'); add(cV, 'vat', 'setVat');
+      step('Writing Rate % and VAT on ' + res.fill.length + ' rows');
+      return self.client.update(c.sheetId, data, 'RAW');
+    }).then(function (w) {
+      if (w === null) return { written: 0, skip: res.skip, done: res.done, bad: [] };
+      step('Checking what was written');
+      var last = raw.lastRow;
+      return self.client.batchGet(c.sheetId, [quoteTab(tab) + '!' + cR + '1:' + cR + last, quoteTab(tab) + '!' + cV + '1:' + cV + last,
+        quoteTab(tab) + '!' + E.colLetter(raw.hm['trx id']) + '1:' + E.colLetter(raw.hm['trx id']) + last], { major: 'COLUMNS' }).then(function (vrs) {
+        var col = function (i) { return (vrs[i] && vrs[i].values && vrs[i].values[0]) || []; };
+        var R = col(0), V = col(1), T = col(2), bad = [];
+        res.fill.forEach(function (f) {
+          var i = f.row - 1;
+          if (E.trxKey(T[i]) !== E.trxKey(f.trx) || E.num(R[i]) !== f.rate || Math.abs(E.num(V[i]) - f.vat) > 0.001) bad.push(f.trx + ' (row ' + f.row + ')');
+        });
+        return { written: res.fill.length, skip: res.skip, done: res.done, bad: bad };
+      });
+    });
+  });
+};
+
 /* ---------- Write corrected dates (Data check) ---------- */
 /** items: [{row, trx, stored (key now in the sheet), fixed (real date key)}]. Each row is checked first. */
 Store.prototype.fixDates = function (items, onStep) {

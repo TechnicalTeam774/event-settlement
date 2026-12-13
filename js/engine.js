@@ -650,7 +650,9 @@ function esImportCell_(v, order) {
 var ES_IMPORT_ALIASES = {
   'merchant id': 'mid', 'store name': 'storename', 'transaction id': 'trx id', 'terminal id': 'tid',
   'bank terminal id': 'terminalid', 'settled amount': 'settlement amount', 'card number': 'card num',
-  'authorization id': 'auth id', 'payment method': 'captured method', 'captured amount': 'transaction amount'
+  'authorization id': 'auth id', 'payment method': 'captured method', 'captured amount': 'transaction amount',
+  // fees: the Kashier export calls them PCC ...; RAW data keeps the rate in "Rate %" (1.5 = 1.5%) and the VAT on the fee in "VAT"
+  'pcc selling rate': 'rate %', 'pcc vat': 'vat'
 };
 
 function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
@@ -745,7 +747,10 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
       else vals[k] = esImportCell_(v, order);
     });
     if (kAA >= 0) vals[kAA] = '0';
+    var kRate = rhdr.indexOf('rate %'), kVat = rhdr.indexOf('vat');
     rows.push({ trx: trx, dk: dk, tid: esNormTid_(d.r[map[kTid]]), values: vals,
+      rate: kRate >= 0 && map[kRate] !== undefined ? esNum_(d.r[map[kRate]]) : NaN,
+      vat: kVat >= 0 && map[kVat] !== undefined ? esNum_(d.r[map[kVat]]) : NaN,
       tm: kTime >= 0 && typeof vals[kTime] === 'number' ? vals[kTime] : 0, seq: esTrxSeq_(trx) || 0 });
   });
   rows.sort(function (a, b) { return (a.dk - b.dk) || (a.tm - b.tm) || (a.seq - b.seq); });
@@ -760,10 +765,41 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
 /*  Web tool additions                                                  */
 /* ------------------------------------------------------------------ */
 
+
+/**
+ * Fill Rate % and VAT on rows already in RAW data, from the same transactions in a Kashier export.
+ * sheet: {rows: [{row, trx, rate, vat, amount, settle}]} (cells as read), plan: esPlanImport_ result.
+ * A cell is written only when it is empty; a row is used only when its TRX ID is on that one row and
+ * |amount| - |amount| x rate% - |VAT| = |Settlement Amount| (within 0.015). Returns {fill: [{row, trx, rate, vat, setRate, setVat}], skip: [{trx, why}], done}.
+ */
+function esPlanRateFill_(sheetRows, plan) {
+  var at = {}, out = { fill: [], skip: [], done: 0 };
+  sheetRows.forEach(function (r) { var k = esTrxKey_(r.trx); if (k) (at[k] = at[k] || []).push(r); });
+  var empty = function (v) { return v === '' || v === null || v === undefined; };
+  plan.rows.forEach(function (x) {
+    var hits = at[esTrxKey_(x.trx)];
+    if (!hits) return;
+    if (hits.length > 1) { out.skip.push({ trx: x.trx, why: 'on ' + hits.length + ' rows (' + hits.map(function (h) { return h.row; }).join(', ') + ')' }); return; }
+    var r = hits[0], eR = empty(r.rate), eV = empty(r.vat);
+    if (!eR && !eV) { out.done++; return; }
+    if (isNaN(x.rate) || isNaN(x.vat)) { out.skip.push({ trx: x.trx, why: 'no rate or VAT in the file' }); return; }
+    if (!eR && Math.abs(esNum_(r.rate) - x.rate) > 1e-9) { out.skip.push({ trx: x.trx, why: 'row ' + r.row + ' already has Rate % ' + r.rate + ', the file says ' + x.rate }); return; }
+    if (!eV && Math.abs(Math.abs(esNum_(r.vat)) - Math.abs(x.vat)) > 0.005) { out.skip.push({ trx: x.trx, why: 'row ' + r.row + ' already has VAT ' + r.vat + ', the file says ' + x.vat }); return; }
+    var a = Math.abs(esNum_(r.amount)), s = Math.abs(esNum_(r.settle));
+    if (isNaN(a) || isNaN(s) || Math.abs(a - a * x.rate / 100 - Math.abs(x.vat) - s) > 0.015) {
+      out.skip.push({ trx: x.trx, why: 'row ' + r.row + ': ' + a + ' - ' + x.rate + '% - VAT ' + (+x.vat.toFixed(2)) + ' = ' + (+(a - a * x.rate / 100 - Math.abs(x.vat)).toFixed(2)) + ', not the Settlement Amount ' + s });
+      return;
+    }
+    out.fill.push({ row: r.row, trx: x.trx, rate: x.rate, vat: x.vat, setRate: eR, setVat: eV });
+  });
+  out.fill.sort(function (p, q) { return p.row - q.row; });
+  return out;
+}
+
 /** Column names (normalized header text) the tool reads from RAW data. */
 var ES_RAW_FIELDS = ['mid', 'storename', 'status', 'trx id', 'type', 'date', 'time', 'amount', 'card type',
   'card num', 'auth id', 'settlement amount', 'settleted', 'settlement status', 'terminalid', 'tid',
-  'currency', 'captured method', 'transaction amount', 'channel'];
+  'currency', 'captured method', 'transaction amount', 'channel', 'rate %', 'vat'];
 var ES_RAW_REQUIRED = ['mid', 'status', 'trx id', 'date', 'settlement amount', 'settleted', 'tid'];
 
 /** Header row (array of cell values) -> {name: 1-based column index}. Missing required names -> {missing}. */
@@ -821,6 +857,7 @@ function esRecsFromColumns_(cols, n, todayKey) {
       card: String(val('card num', i)).trim(), auth: String(val('auth id', i)).trim(),
       currency: String(val('currency', i)).trim(), method: String(val('captured method', i)).trim(),
       trxAmount: val('transaction amount', i), channel: String(val('channel', i)).trim(),
+      rate: val('rate %', i), vat: val('vat', i),
       termId: String(val('terminalid', i)).trim(), stLabel: String(val('settlement status', i)).trim().toUpperCase()
     };
     recs.push(r);
@@ -1211,7 +1248,7 @@ function esTodayKey_(now) {
 // == PURE END ==
 
 var api = {
-  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, IMPORT_ALIASES: ES_IMPORT_ALIASES, typeOk: esTypeOk_, approved: esApproved_, counts: esCounts_, signedC: esSignedC_, BANK_HEADERS: ES_BANK_HEADERS, BANK_YELLOW: ES_BANK_YELLOW, BANKS: ES_BANKS, SWIFT: ES_SWIFT, bankGuess: esBankGuess_, bankHits: esBankHits_, bankInfo: esBankInfo_, bankResolve: esBankResolve_, trxKey: esTrxKey_, midTotals: esMidTotals_, shiftMonth: esShiftMonth_,
+  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, IMPORT_ALIASES: ES_IMPORT_ALIASES, typeOk: esTypeOk_, approved: esApproved_, counts: esCounts_, signedC: esSignedC_, BANK_HEADERS: ES_BANK_HEADERS, BANK_YELLOW: ES_BANK_YELLOW, BANKS: ES_BANKS, SWIFT: ES_SWIFT, bankGuess: esBankGuess_, bankHits: esBankHits_, bankInfo: esBankInfo_, bankResolve: esBankResolve_, trxKey: esTrxKey_, planRateFill: esPlanRateFill_, midTotals: esMidTotals_, shiftMonth: esShiftMonth_,
   RAW_FIELDS: ES_RAW_FIELDS, RAW_REQUIRED: ES_RAW_REQUIRED,
   isDate: esIsDate_, key: esKey_, keyParts: esKeyParts_, validYMD: esValidYMD_, serialToKey: esSerialToKey_,
   keyToSerial: esKeyToSerial_, addDays: esAddDays_, keyLabel: esKeyLabel_, payLabel: esPayLabel_, keyDMY: esKeyDMY_,
