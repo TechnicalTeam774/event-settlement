@@ -636,6 +636,8 @@ function loadSalesGrid(grid, source) {
   S.batch.src = { grid: grid, buf: grid.buf || null, r0: grid.r0 || 0, c0: grid.c0 || 0, headerRow: parsed.headerRow, name: source };
   S.batch.lastCopy = null;
   S.batch.alert = null;
+  S.batch.monthFix = S.raw ? E.monthFixes(parsed.lines, S.raw.recs, S.raw.lastDataKey) : [];
+  E.trimOverlaps(parsed.lines);
   recomputeBatch();
   saveDraft();
   refreshRail();
@@ -649,6 +651,13 @@ function viewBatch() {
     lines.length ? '<label class="btn">Open another file<input type="file" accept=".xlsx,.xls,.csv" data-action="sales-file" hidden></label>' +
       '<button class="btn danger" data-action="batch-clear">Clear</button>' : '');
   if (b.alert) h += '<div class="alert ' + b.alert.kind + '">' + b.alert.html + '</div>';
+  if (b.monthFix && b.monthFix.length) {
+    var mf = b.monthFix, mo = E.keyParts(mf[0].from), wrote = {};
+    mf.forEach(function (x) { wrote[E.MON[E.keyParts(x.line.from).m - 1]] = 1; });
+    h += '<div class="alert err" id="monthfix"><b>' + plural(mf.length, 'line') + ' have nothing in the month written (' + esc(Object.keys(wrote).join(', ')) + ')</b>, but the same days in ' +
+      esc(E.MON[mo.m - 1] + ' ' + mo.y) + ' have transactions: lines ' + esc(mf.map(function (x) { return x.line.row; }).join(', ')) + '. ' +
+      '<button class="btn primary" data-action="month-fix">Read them as ' + esc(E.MON[mo.m - 1]) + '</button> <button class="btn link" data-action="month-keep">Keep as written</button></div>';
+  }
   if (!lines.length) {
     h += '<div class="panel"><div class="drop" id="drop"><p><b>Open the Sales request file</b> (.xlsx)</p>' +
       '<label class="btn primary">Choose file<input type="file" accept=".xlsx,.xls,.csv" data-action="sales-file" hidden></label>' +
@@ -1234,7 +1243,7 @@ function downloadBankFile(lines, batchId, payKey, results) {
 /** "12 lines -> 9 bank rows (same account added up)", plus a warning when one account has two holder names. */
 function groupNote(lines) {
   var g = E.bankGroups(lines), odd = g.filter(function (x) { return x.holders.length > 1; });
-  var h = g.length === lines.length ? '' : plural(lines.length, 'line') + ' went into ' + plural(g.length, 'bank row') + ': lines with the same account are added up, Comments lists their TIDs.';
+  var h = g.length === lines.length ? '' : 'Bank file: one row per line; rows of the same account are under each other (' + plural(g.length, 'account') + ').';
   if (odd.length) h += ' <b class="neg">Check the holder name:</b> ' + odd.map(function (x) { return esc(x.account + ' (' + x.holders.join(' / ') + ')'); }).join(', ') + ' (the first name is used).';
   return h;
 }
@@ -1248,9 +1257,9 @@ var COPY_HEAD = ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on'
 function salesCopy(results, paid, batchId, payKey) {
   var src = S.batch.src;
   if (!src) return Promise.resolve({ ok: false, html: 'Open the Sales file again to get your sheet with the amounts.' });
-  var paidBy = {}, bankRow = {}, groups = E.bankGroups(paid.map(bankLineOf));
-  paid.forEach(function (r, i) { paidBy[r.line.row] = r; });
-  groups.forEach(function (g, gi) { g.lines.forEach(function (i) { bankRow[paid[i].line.row] = gi + 1; }); });
+  var paidBy = {}, bankRow = {};
+  paid.forEach(function (r) { paidBy[r.line.row] = r; });
+  E.bankOrder(paid.map(bankLineOf)).forEach(function (i, pos) { bankRow[paid[i].line.row] = pos + 1; });
   var out = [], sumC = 0, sumN = 0;
   results.forEach(function (r) {
     var L = r.line;
@@ -1546,11 +1555,22 @@ root.addEventListener('click', function (e) {
     }
     case 'batch-clear':
       modal({ title: 'Clear the Sales request?', html: '<p>The lines leave this page. Payouts already made stay in the Payout Log.</p>', ok: 'Clear', okClass: 'danger' })
-        .then(function (y) { if (!y) return; S.batch.lines = []; S.batch.results = null; S.batch.source = ''; S.batch.src = null; S.batch.lastCopy = null; S.batch.alert = null; saveDraft(); refreshRail(); renderView(); });
+        .then(function (y) { if (!y) return; S.batch.lines = []; S.batch.results = null; S.batch.source = ''; S.batch.src = null; S.batch.lastCopy = null; S.batch.monthFix = []; S.batch.alert = null; saveDraft(); refreshRail(); renderView(); });
       break;
     case 'batch-pay': batchPay(); break;
     case 'batch-breakdown': batchBreakdown(el.getAttribute('data-mode')); break;
     case 'batch-draft': batchDraft(); break;
+    case 'month-fix': {
+      (S.batch.monthFix || []).forEach(function (x) {
+        x.line.monthNote = 'Sales file says ' + E.keyLabel(x.line.from) + ' to ' + E.keyLabel(x.line.to) + ': read as ' + E.keyLabel(x.from) + ' to ' + E.keyLabel(x.to);
+        x.line.from = x.from; x.line.to = x.to;
+      });
+      S.batch.monthFix = [];
+      E.trimOverlaps(S.batch.lines);
+      recomputeBatch(); saveDraft(); renderView();
+      break;
+    }
+    case 'month-keep': S.batch.monthFix = []; renderView(); break;
     case 'sales-copy': {
       var lc = S.batch.lastCopy;
       if (!lc) { toast('Download the files or settle first.', true); break; }
@@ -1651,6 +1671,7 @@ root.addEventListener('change', function (e) {
     if (!L) return;
     if (p[1] === 'from' || p[1] === 'to') {
       L[p[1]] = dk;
+      L.trimNote = null; L.coveredBy = null; L.monthNote = null;
       if (L.from && L.to) { L.dateError = null; L.parsedDates = false; L.manualDates = true; }
     } else if (p[1] === 'adj') { L.adjText = v; var adj = parseAdj(v); L.adjC = adj.c; L.adjInvalid = adj.bad; }
     else if (p[1] === 'reason') L.adjReason = v.trim();

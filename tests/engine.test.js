@@ -92,7 +92,7 @@ t('Sales sheet: banks in English or Arabic, wallets, amount column without a hea
   var out = E.parseSalesGrid(grid, st, 20261211);
   var codes = out.lines.map(function (l) { return l.bankCode; });
   assert.deepStrictEqual(codes, ['NBE', 'AAIB', 'MIDG', 'ADIB', 'MISR', 'MIDG', 'NBE', '']);
-  assert.strictEqual(out.lines[3].bankGuessed, true);
+  assert.ok(!out.lines[3].bankGuessed, 'Abu Dhabi Islamic Bank is a known name now');
   assert.strictEqual(out.lines[2].account, '01001234567');
   assert.strictEqual(out.lines[0].account, 'EG000001');
   assert.strictEqual(out.lines[0].salesAmtC, 10050);
@@ -108,7 +108,7 @@ t('bank file rows: 11 columns, comment = TID, amounts in EGP', function () {
   assert.deepStrictEqual(rows[0], ['', '', '', 'Holder A', 'EG0001', 'NBE', '', 191790.39, '', '32036277170', '']);
 });
 
-t('bank file: same account = one row, summed; TID listed once; other accounts stay apart', function () {
+t('bank file: one row per line, same account rows under each other, nothing added up', function () {
   var rows = E.bankRows([
     { holder: 'Omar A', account: '100046481776', bankCode: 'CIB', finalC: 10000, tid: '111' },
     { holder: 'Sara B', account: 'EG98 0003', bankCode: 'NBE', finalC: 250, tid: '222' },
@@ -117,12 +117,45 @@ t('bank file: same account = one row, summed; TID listed once; other accounts st
     { holder: 'Sara B', account: 'EG980003', bankCode: 'NBE', finalC: 1, tid: '444' },
     { holder: 'Other', account: '100046481776', bankCode: 'NBE', finalC: 7, tid: '555' }
   ]);
-  assert.strictEqual(rows.length, 3);
-  assert.deepStrictEqual(rows[0], ['', '', '', 'Omar A', '100046481776', 'CIB', '', 151, '', '111 - 333', '']);
-  assert.deepStrictEqual(rows[1], ['', '', '', 'Sara B', 'EG980003', 'NBE', '', 2.51, '', '222 - 444', '']);
-  assert.deepStrictEqual(rows[2], ['', '', '', 'Other', '100046481776', 'NBE', '', 0.07, '', '555', '']);
-  var total = rows.reduce(function (a, r) { return a + Math.round(r[7] * 100); }, 0);
-  assert.strictEqual(total, 10000 + 250 + 5001 + 99 + 1 + 7);
+  assert.deepStrictEqual(rows.map(function (r) { return [r[4], r[9], r[7]]; }), [
+    ['100046481776', '111', 100], ['100046481776', '333', 50.01], ['100046481776', '111', 0.99],
+    ['EG980003', '222', 2.5], ['EG980003', '444', 0.01], ['100046481776', '555', 0.07]]);
+});
+
+t('bank names Sales writes: EG bank, E-Bank, Arab Bank', function () {
+  var st = E.bankState(E.BANK_SEED);
+  assert.deepStrictEqual(['EG bank', 'E-Bank', 'Arab Bank', 'ENBD\r\n', 'ABC'].map(function (n) { return E.bankCode(n, st); }), ['EGB', 'EDBE', 'ARAB', 'ENBD', 'ABC']);
+});
+
+t('same TID twice, same account, overlapping dates: the shared day is paid once; other account stays blocked', function () {
+  var mk = function (row, tid, f, t, acc) { return { row: row, tid: tid, from: f, to: t, account: acc, bankCode: 'CIB', holder: 'H', adjC: 0 }; };
+  var a = mk(16, '76', 20261210, 20261213, '100046481776'), b = mk(66, '76', 20261126, 20261210, '1000 4648 1776'),
+    c = mk(70, '76', 20261201, 20261205, '100046481776'), d = mk(5, '99', 20261201, 20261205, '1'), e = mk(6, '99', 20261204, 20261206, '2');
+  var lines = [a, b, c, d, e];
+  E.trimOverlaps(lines);
+  assert.deepStrictEqual([a.from, a.to], [20261211, 20261213]);
+  assert.ok(/Starts 11-Dec-2026, not 10-Dec-2026.*line 66/.test(a.trimNote), a.trimNote);
+  assert.deepStrictEqual([b.from, b.to, b.trimNote], [20261126, 20261210, undefined]);
+  assert.strictEqual(c.coveredBy, 66);
+  assert.deepStrictEqual([d.from, e.from, e.trimNote], [20261201, 20261204, undefined]);
+  var recs = [];
+  for (var k = 20261126; k <= 20261130; k++) recs.push({ row: k, tid: '76', dateKey: k, amtC: 100, status: 'Approved', type: 'PAYMENT' });
+  for (k = 20261201; k <= 20261213; k++) recs.push({ row: k, tid: '76', dateKey: k, amtC: 100, status: 'Approved', type: 'PAYMENT' });
+  var res = E.computeLines(lines, recs, { todayKey: 20261214, lastDataKey: 20261213, paidAdj: {} });
+  assert.deepStrictEqual(res.slice(0, 3).map(function (r) { return [r.status, r.cnt]; }), [['WARN', 3], ['OK', 15], ['ZERO', 0]]);
+  assert.strictEqual(res[0].cnt + res[1].cnt, 18, '26 Nov to 13 Dec = 18 days, each once');
+  assert.strictEqual(res[3].status, 'BLOCK'); assert.strictEqual(res[4].status, 'BLOCK');
+});
+
+t('"10,11,12,13 September" with money only in December: offered as December, nothing changed by itself', function () {
+  var lines = E.parseSalesGrid([['brand', 'TID', 'Bank', 'Account', 'Holder', 'DATE'],
+    ['A', 1, 'CIB', '9', 'H', '10,11,12,13 September'], ['B', 2, 'CIB', '9', 'H', '10,11,12,13 September'], ['C', 3, 'CIB', '9', 'H', '5 till 13 December']],
+    E.bankState(E.BANK_SEED), 20261214).lines;
+  var recs = [{ tid: '1', dateKey: 20261211, amtC: 5, status: 'Approved', type: 'PAYMENT' }, { tid: '2', dateKey: 20260911, amtC: 5, status: 'Approved', type: 'PAYMENT' },
+    { tid: '2', dateKey: 20261211, amtC: 5, status: 'Approved', type: 'PAYMENT' }, { tid: '3', dateKey: 20261206, amtC: 5, status: 'Approved', type: 'PAYMENT' }];
+  var fx = E.monthFixes(lines, recs, 20261213);
+  assert.deepStrictEqual(fx.map(function (x) { return [x.line.tid, x.from, x.to]; }), [['1', 20261210, 20261213]]);
+  assert.strictEqual(lines[0].from, 20260910);
 });
 
 t('Finance breakdown per MID equals the bank total', function () {
