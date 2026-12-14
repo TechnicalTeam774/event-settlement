@@ -72,12 +72,15 @@ server.listen(0, async function () {
     await pg.waitForSelector('[data-action="batch-draft"]');
     var ready = await pg.textContent('.fig .v');
     var draft = await save(function () { return pg.click('[data-action="batch-draft"]'); });
-    assert.strictEqual(draft.length, 2, 'draft gives bank file and finance breakdown');
+    assert.strictEqual(draft.length, 3, 'draft gives bank file, finance breakdown and the Sales sheet with amounts: ' + draft.join(', '));
     assert.ok(draft.every(function (f) { return /DRAFT_/.test(path.basename(f)); }));
     assert.ok(/nothing is marked paid/i.test(await pg.textContent('.alert')));
     var paidBefore = await pg.evaluate(function () { return document.querySelectorAll('.chip.DONE').length; });
     assert.strictEqual(paidBefore, 0);
-    ok('Download files (not settled) gives two DRAFT files and marks nothing');
+    var dcopy = sheet(draft.filter(function (f) { return /DRAFT_amounts/.test(f); })[0]);
+    assert.strictEqual(dcopy[0][8], 'Settlement amount');
+    assert.ok(dcopy.slice(1, 15).every(function (r) { return /^(Not settled yet \(draft\)|Not settled: )/.test(r[12]); }), 'draft copy says not settled');
+    ok('Download files (not settled) gives three DRAFT files (bank, breakdown, Sales sheet with amounts) and marks nothing');
 
     await pg.click('[data-action="batch-pay"]');
     await pg.waitForSelector('.modal');
@@ -116,6 +119,55 @@ server.listen(0, async function () {
     var all = function (file) { var w = X.read(fs.readFileSync(file), { type: 'buffer' }); return JSON.stringify(w.SheetNames.map(function (nm) { return [nm, X.utils.sheet_to_json(w.Sheets[nm], { header: 1, defval: '' })]; })); };
     assert.strictEqual(all(again[0]), all(fin), 'every tab the same');
     ok('Finance breakdown from Payouts is the same file');
+
+    // Sales file with a TID twice (two periods), and two TIDs on one account: one bank row, each line its own amount
+    var dm = await pg.evaluate(function () {
+      var E = window.ESEngine, S = window.ESApp.state, t = window.ESFake.demoBooks(E, S.today).tids;
+      var one = function (tid, f, to) { var c = 0, n = 0; S.raw.recs.forEach(function (r) { if (r.tid === tid && !r.paid && !r.dupOf && E.counts(r) && r.dateKey >= f && r.dateKey <= to) { c += r.amtC; n++; } }); return [c, n]; };
+      var cand = t.slice(14), unpaid = function (tid) { var d = {}; S.raw.recs.forEach(function (r) { if (r.tid === tid && !r.paid && !r.dupOf && E.counts(r)) d[r.dateKey] = 1; }); return Object.keys(d).map(Number).sort(function (x, y) { return x - y; }); };
+      var rep = cand.filter(function (x) { return unpaid(x.tid).length >= 2; })[0], dk = unpaid(rep.tid), d1 = dk[0], d2 = dk[dk.length - 1];
+      var oth = cand.filter(function (x) { return x !== rep && one(x.tid, d1, d2)[1] > 0; }).slice(0, 2);
+      var pick = [rep].concat(oth);
+      return { t: pick.map(function (x) { return { tid: x.tid, name: x.name }; }), d1: E.keyDMY(d1), d2: E.keyDMY(d2), d1b: E.keyDMY(E.addDays(d2, -1)),
+        a: one(rep.tid, d1, E.addDays(d2, -1)), b: one(rep.tid, d2, d2), c: one(oth[0].tid, d1, d2), d: one(oth[1].tid, d1, d2) };
+    });
+    assert.ok(dm.a[1] && dm.b[1] && dm.c[1] && dm.d[1], 'demo has unpaid transactions on both days: ' + JSON.stringify(dm));
+    var T = dm.t, ACC = '100046481776';
+    var grid = [['Cherry test', '', '', '', '', '', ''], ['brand name', 'TID', 'Bank Name', 'Account Number', 'Holder Name', 'From', 'To'],
+      [T[0].name, Number(T[0].tid), 'CIB', ACC, 'Same Owner', dm.d1, dm.d1b],
+      [T[1].name, Number(T[1].tid), 'CIB', ACC, 'Same Owner', dm.d1, dm.d2],
+      [T[2].name, Number(T[2].tid), 'NBE', '9988776655', 'Other Owner', dm.d1, dm.d2],
+      [T[0].name, Number(T[0].tid), 'CIB', ACC, 'Same Owner', dm.d2, dm.d2]];
+    var wbIn = X.utils.book_new(); X.utils.book_append_sheet(wbIn, X.utils.aoa_to_sheet(grid), 'Sheet1');
+    var inFile = path.join(dir, 'Cherry test.xlsx'); fs.writeFileSync(inFile, X.write(wbIn, { type: 'buffer', bookType: 'xlsx' }));
+    await pg.click('[data-action="go"][data-view="batch"]');
+    await pg.setInputFiles('input[data-action="sales-file"]', inFile);
+    await pg.waitForFunction(function () { return /Cherry test/.test(document.body.textContent) && document.querySelectorAll('.batch tbody tr').length === 4; });
+    var sum4 = dm.a[0] + dm.b[0] + dm.c[0] + dm.d[0];
+    assert.strictEqual(Math.round(Number(String(await pg.textContent('.fig .v')).replace(/[^\d.]/g, '')) * 100), sum4, 'screen total = the four periods');
+    await pg.click('[data-action="batch-pay"]');
+    await pg.waitForSelector('.modal');
+    var f3 = await save(function () { return pg.click('.modal .foot .btn.primary'); });
+    for (var w3 = 0; w3 < 30 && f3.length < 3; w3++) await pg.waitForTimeout(100);
+    var bk3 = sheet(f3.filter(function (f) { return /_Batch_/.test(f); })[0]);
+    assert.strictEqual(bk3.length, 3, 'two bank rows: ' + JSON.stringify(bk3));
+    assert.strictEqual(String(bk3[1][4]), ACC); assert.strictEqual(bk3[1][9], T[0].tid + ' - ' + T[1].tid);
+    assert.strictEqual(Math.round(bk3[1][7] * 100), dm.a[0] + dm.b[0] + dm.c[0]);
+    assert.strictEqual(String(bk3[2][9]), T[2].tid); assert.strictEqual(Math.round(bk3[2][7] * 100), dm.d[0]);
+    var cpF = f3.filter(function (f) { return /Cherry test - Settled_/.test(f); })[0];
+    assert.ok(cpF, 'your sheet with amounts: ' + f3.join(', '));
+    var cp = sheet(cpF);
+    assert.deepStrictEqual(cp[0].slice(0, 7), grid[0]); assert.deepStrictEqual(cp[1].slice(0, 7), grid[1]);
+    assert.deepStrictEqual(cp[1].slice(7), ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on', 'Bank file row', 'Note']);
+    [[2, dm.a, 1], [3, dm.c, 1], [4, dm.d, 2], [5, dm.b, 1]].forEach(function (x) {
+      var r = cp[x[0]];
+      assert.deepStrictEqual(r.slice(0, 7).map(String), grid[x[0]].map(String), 'row ' + x[0] + ' unchanged');
+      assert.strictEqual(Math.round(r[7] * 100), x[1][0], 'row ' + x[0] + ' amount'); assert.strictEqual(r[8], x[1][1]);
+      assert.ok(/^Settled \d+-\w+-\d{4} \(EVT-/.test(r[11]), r[11]); assert.strictEqual(r[12], x[2]);
+    });
+    var totRow = cp[cp.length - 1];
+    assert.strictEqual(Math.round(totRow[7] * 100), sum4); assert.strictEqual(totRow[9], 'Total = bank file');
+    ok('Sales file with a TID twice (2 periods, ' + (dm.a[0] / 100) + ' + ' + (dm.b[0] / 100) + ') and 2 TIDs on one account: 1 bank row ' + (Math.round(bk3[1][7] * 100) / 100) + ', your sheet comes back with each line\'s own amount, total ' + (sum4 / 100) + ' = bank file');
 
     // Settle a TID: the bank is typed by name; the code comes from the Swift list
     var c2 = await browser.newContext({ viewport: { width: 1360, height: 900 }, acceptDownloads: true });

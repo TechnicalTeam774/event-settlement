@@ -633,6 +633,8 @@ function loadSalesGrid(grid, source) {
   if (!parsed.lines.length) { toast('No lines with a TID were found in ' + source + '.', true); return; }
   S.batch.lines = parsed.lines;
   S.batch.source = source;
+  S.batch.src = { grid: grid, buf: grid.buf || null, r0: grid.r0 || 0, c0: grid.c0 || 0, headerRow: parsed.headerRow, name: source };
+  S.batch.lastCopy = null;
   S.batch.alert = null;
   recomputeBatch();
   saveDraft();
@@ -735,6 +737,7 @@ function batchPay() {
     ok: 'Settle'
   }).then(function (yes) {
     if (!yes) return;
+    var before = res.slice();
     runSettle(activeLines(), res, b.payKey, b.source || 'Pasted Sales lines').then(function (out) {
       if (!out) return;
       out.paid.forEach(function (r) {
@@ -744,11 +747,16 @@ function batchPay() {
       recomputeBatch();
       lsDel('es.draft');
       var tie = downloadBankFile(out.paid.map(bankLineOf), out.batchId, out.payKey, out.paid);
-      S.batch.alert = { kind: tie.ok ? 'ok' : 'err', html: 'Paid ' + esc(out.batchId) + ': ' + plural(out.paid.length, 'line') + ', ' + plural(out.trx, 'transaction') + ', ' +
-        E.fmtC(out.total) + ' EGP. ' + tie.html + ' <button class="btn link" data-action="bank-again" data-batch="' + esc(out.batchId) + '">Bank file again</button>' +
-        '<button class="btn link" data-action="payout-finance" data-batch="' + esc(out.batchId) + '">Finance breakdown again</button>' };
-      refreshRail();
-      renderView();
+      var allRes = out.results || before;
+      S.batch.lastCopy = { results: allRes, paid: out.paid, batchId: out.batchId, payKey: out.payKey };
+      salesCopy(allRes, out.paid, out.batchId, out.payKey).then(function (cp) {
+        S.batch.alert = { kind: tie.ok && cp.ok ? 'ok' : 'err', html: 'Paid ' + esc(out.batchId) + ': ' + plural(out.paid.length, 'line') + ', ' + plural(out.trx, 'transaction') + ', ' +
+          E.fmtC(out.total) + ' EGP. ' + tie.html + ' ' + cp.html + ' <button class="btn link" data-action="bank-again" data-batch="' + esc(out.batchId) + '">Bank file again</button>' +
+          '<button class="btn link" data-action="payout-finance" data-batch="' + esc(out.batchId) + '">Finance breakdown again</button>' +
+          (cp.ok ? '<button class="btn link" data-action="sales-copy">Your sheet again</button>' : '') };
+        refreshRail();
+        renderView();
+      });
     });
   });
 }
@@ -1124,6 +1132,8 @@ function readGrid(file, typed) {
         }
         grid.push(row);
       }
+      grid.r0 = range.s.r; grid.c0 = range.s.c;
+      if (!csv) grid.buf = buf;
       return grid;
     });
   });
@@ -1154,8 +1164,9 @@ function setFmt(ws, X, col, fromRow, toRow, z, asText) {
 /** The bank bulk file in the Banque Misr template layout (Event_01_Batch_07_Dec_2026.xlsx): yellow D, E, F, H. */
 function bankFileSheet(lines) {
   var rows = E.bankRows(lines);
-  rows.forEach(function (r) { r[9] = /^\d{1,15}$/.test(String(r[9])) ? Number(r[9]) : r[9]; });
-  return { name: 'Sheet1', rows: [E.BANK_HEADERS].concat(rows), cols: [12, 11, 10, 31, 31, 12, 18, 17, 17, 13, 6],
+  var wide = 13;
+  rows.forEach(function (r) { wide = Math.max(wide, String(r[9]).length + 2); r[9] = /^\d{1,15}$/.test(String(r[9])) ? Number(r[9]) : r[9]; });
+  return { name: 'Sheet1', rows: [E.BANK_HEADERS].concat(rows), cols: [12, 11, 10, 31, 31, 12, 18, 17, 17, Math.min(wide, 60), 6],
     yellow: E.BANK_YELLOW, text: [3, 4, 5], money: [7] };
 }
 function bankTotalC(lines) { return lines.reduce(function (s, x) { return s + Math.round(x.finalC); }, 0); }
@@ -1215,8 +1226,75 @@ function resultMidLines(results) {
 /** Bank file (+ Finance breakdown when the settled results are given). Returns {ok, html} for the message. */
 function downloadBankFile(lines, batchId, payKey, results) {
   window.ESXlsx.save(E.bankFileName(S.cfg.prefix || 'Event', batchId, payKey), [bankFileSheet(lines)]);
-  if (!results) return { ok: true, html: 'Bank file downloaded.' };
-  return financeFile(E.midTotals(resultMidLines(results)), bankTotalC(lines), financeName(batchId, payKey), tidTabs(results, E.payLabel(payKey)));
+  if (!results) return { ok: true, html: 'Bank file downloaded. ' + groupNote(lines) };
+  var tie = financeFile(E.midTotals(resultMidLines(results)), bankTotalC(lines), financeName(batchId, payKey), tidTabs(results, E.payLabel(payKey)));
+  tie.html += ' ' + groupNote(lines);
+  return tie;
+}
+/** "12 lines -> 9 bank rows (same account added up)", plus a warning when one account has two holder names. */
+function groupNote(lines) {
+  var g = E.bankGroups(lines), odd = g.filter(function (x) { return x.holders.length > 1; });
+  var h = g.length === lines.length ? '' : plural(lines.length, 'line') + ' went into ' + plural(g.length, 'bank row') + ': lines with the same account are added up, Comments lists their TIDs.';
+  if (odd.length) h += ' <b class="neg">Check the holder name:</b> ' + odd.map(function (x) { return esc(x.account + ' (' + x.holders.join(' / ') + ')'); }).join(', ') + ' (the first name is used).';
+  return h;
+}
+
+/*
+ * The uploaded Sales sheet, unchanged, with columns added at the end: the amount of every line for its own dates,
+ * its transactions, the dates counted, when it was settled, and its row in the bank file. results: every line of the
+ * request (before settling); paid: the lines in the bank file; batchId null = draft (nothing settled).
+ */
+var COPY_HEAD = ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on', 'Bank file row', 'Note'];
+function salesCopy(results, paid, batchId, payKey) {
+  var src = S.batch.src;
+  if (!src) return Promise.resolve({ ok: false, html: 'Open the Sales file again to get your sheet with the amounts.' });
+  var paidBy = {}, bankRow = {}, groups = E.bankGroups(paid.map(bankLineOf));
+  paid.forEach(function (r, i) { paidBy[r.line.row] = r; });
+  groups.forEach(function (g, gi) { g.lines.forEach(function (i) { bankRow[paid[i].line.row] = gi + 1; }); });
+  var out = [], sumC = 0, sumN = 0;
+  results.forEach(function (r) {
+    var L = r.line;
+    if (!L.srcRow) return;
+    var p = paidBy[L.row], v;
+    if (p) {
+      sumC += p.finalC; sumN += p.cnt;
+      v = [p.finalC / 100, p.cnt, E.keyLabel(L.from), E.keyLabel(L.to),
+        batchId ? 'Settled ' + E.keyLabel(payKey) + ' (' + batchId + ')' : 'Not settled yet (draft)', bankRow[L.row],
+        (p.line.adjC ? 'Includes adjustment ' + E.fmtC(p.line.adjC) + (p.line.adjReason ? ': ' + p.line.adjReason : '') + '. ' : '') +
+          p.notes.filter(function (n) { return n.k !== 'I'; }).map(function (n) { return n.t; }).join('. ')];
+    } else if (r.status === 'DONE') {
+      v = [L.paidC ? L.paidC / 100 : '', L.paidCnt || '', E.keyLabel(L.from), E.keyLabel(L.to), 'Settled before (' + (L.batch || '') + ')', '', 'Not in this bank file'];
+    } else {
+      v = ['', r.cnt || '', L.from ? E.keyLabel(L.from) : '', L.to ? E.keyLabel(L.to) : '', 'Not settled: ' + (STATUS_TEXT[r.status] || r.status), '',
+        r.notes.filter(function (n) { return n.k !== 'I'; }).map(function (n) { return n.t; }).join('. ')];
+    }
+    out.push({ srcRow: L.srcRow, v: v });
+  });
+  var bankC = bankTotalC(paid.map(bankLineOf));
+  if (sumC !== bankC) return Promise.resolve({ ok: false, html: '<b>Your sheet was not written:</b> its lines add up to ' + esc(E.fmtC(sumC)) + ', the bank file is ' + esc(E.fmtC(bankC)) + '.' });
+  return loadXLSX().then(function (X) {
+    var wb, ws;
+    if (src.buf) { wb = X.read(src.buf, { type: 'array', cellNF: true, cellStyles: true }); ws = wb.Sheets[wb.SheetNames[0]]; }
+    else { wb = X.utils.book_new(); ws = X.utils.aoa_to_sheet(src.grid); X.utils.book_append_sheet(wb, ws, 'Sheet1'); }
+    var rg = X.utils.decode_range(ws['!ref'] || 'A1'), c0 = rg.e.c + 1, r0 = src.buf ? src.r0 : 0, lastR = rg.e.r;
+    var put = function (r, j, v) {
+      if (v === '' || v === null || v === undefined) return;
+      ws[X.utils.encode_cell({ r: r, c: c0 + j })] = typeof v === 'number' ? { t: 'n', v: v, z: j === 0 ? '#,##0.00' : '0' } : { t: 's', v: String(v) };
+    };
+    if (src.headerRow) COPY_HEAD.forEach(function (h, j) { put(r0 + src.headerRow - 1, j, h); });
+    out.forEach(function (o) { var r = r0 + o.srcRow - 1; o.v.forEach(function (v, j) { put(r, j, v); }); if (r > lastR) lastR = r; });
+    var tr = lastR + 2;
+    put(tr, 0, sumC / 100); put(tr, 1, sumN); put(tr, 2, 'Total = bank file');
+    rg.e.c = c0 + COPY_HEAD.length - 1; rg.e.r = tr;
+    ws['!ref'] = X.utils.encode_range(rg);
+    var cols = ws['!cols'] || [];
+    [16, 12, 12, 12, 30, 12, 40].forEach(function (w, j) { cols[c0 + j] = { wch: w }; });
+    ws['!cols'] = cols;
+    var base = String(src.name || 'Sales request').replace(/\.(xlsx|xls|csv)$/i, '');
+    var tag = batchId ? 'Settled_' + E.keyDMY(payKey).replace(/\//g, '-') : 'DRAFT_amounts';
+    X.writeFile(wb, (base + ' - ' + tag).replace(/[\\/:*?"<>|]+/g, '_') + '.xlsx', { bookType: 'xlsx' });
+    return { ok: true, html: 'Your sheet downloaded with the amount of every line (' + plural(out.length, 'line') + ', total ' + esc(E.fmtC(sumC)) + ' EGP = bank file).' };
+  }).catch(function (e) { return { ok: false, html: esc(e.message) }; });
 }
 
 /** Draft files for the ready lines: nothing is written to the sheets. */
@@ -1230,9 +1308,14 @@ function batchDraft() {
   window.ESXlsx.save(tag, [bankFileSheet(lines)]);
   var tie = financeFile(E.midTotals(resultMidLines(elig)), bankTotalC(lines), financeName('EVT-0-1', b.payKey, true), tidTabs(elig, ''));
   lsSet('es.draft', { at: E.keyLabel(S.today), total: E.fmtC(bankTotalC(lines)), lines: elig.length });
-  b.alert = { kind: tie.ok ? 'info' : 'err', html: tie.html + ' These are drafts: <b>nothing is marked paid</b> until you press Settle.' };
-  refreshRail();
-  renderView();
+  tie.html += ' ' + groupNote(lines);
+  var all = b.results.slice();
+  b.lastCopy = { results: all, paid: elig, batchId: null, payKey: b.payKey };
+  salesCopy(all, elig, null, b.payKey).then(function (cp) {
+    b.alert = { kind: tie.ok && cp.ok ? 'info' : 'err', html: tie.html + ' ' + cp.html + ' These are drafts: <b>nothing is marked paid</b> until you press Settle.' };
+    refreshRail();
+    renderView();
+  });
 }
 
 /** Finance breakdown of a payout from the Payout Log (transactions give the MID of every amount). */
@@ -1463,11 +1546,17 @@ root.addEventListener('click', function (e) {
     }
     case 'batch-clear':
       modal({ title: 'Clear the Sales request?', html: '<p>The lines leave this page. Payouts already made stay in the Payout Log.</p>', ok: 'Clear', okClass: 'danger' })
-        .then(function (y) { if (!y) return; S.batch.lines = []; S.batch.results = null; S.batch.source = ''; S.batch.alert = null; saveDraft(); refreshRail(); renderView(); });
+        .then(function (y) { if (!y) return; S.batch.lines = []; S.batch.results = null; S.batch.source = ''; S.batch.src = null; S.batch.lastCopy = null; S.batch.alert = null; saveDraft(); refreshRail(); renderView(); });
       break;
     case 'batch-pay': batchPay(); break;
     case 'batch-breakdown': batchBreakdown(el.getAttribute('data-mode')); break;
     case 'batch-draft': batchDraft(); break;
+    case 'sales-copy': {
+      var lc = S.batch.lastCopy;
+      if (!lc) { toast('Download the files or settle first.', true); break; }
+      salesCopy(lc.results, lc.paid, lc.batchId, lc.payKey).then(function (cp) { toast(cp.html.replace(/<[^>]+>/g, ''), !cp.ok); });
+      break;
+    }
     case 'payout-finance': payoutFinance(el.getAttribute('data-batch')); break;
     case 'bank-again': bankAgain(el.getAttribute('data-batch')); break;
     case 'line-remove': {

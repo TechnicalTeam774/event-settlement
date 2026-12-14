@@ -1087,12 +1087,32 @@ function esBankFileName_(prefix, batchId, payKey) {
   return (prefix || 'Event') + '_' + seq + '_Batch_' + ('0' + p.d).slice(-2) + '_' + ES_MON[p.m - 1] + '_' + p.y;
 }
 
-/** Bank file rows (without header) for paid lines: [holder, account, code, amount, tid]. */
+/**
+ * Bank file rows (without header). Lines paid to the same account (same bank code + account number, spaces and case
+ * ignored) become ONE row with the summed amount; Comments lists their TIDs once each ("TID1 - TID2"). Rows keep the
+ * order of first appearance. Returns rows [_, _, _, holder, account, code, _, amount, _, tids, _].
+ */
 function esBankRows_(lines) {
-  return lines.map(function (x) {
-    return ['', '', '', String(x.holder || '').replace(/\s+/g, ' ').trim(), String(x.account).replace(/[\s\u00A0]/g, ''), x.bankCode, '',
-      Math.round(x.finalC) / 100, '', x.tid, ''];
+  return esBankGroups_(lines).map(function (g) {
+    return ['', '', '', g.holder, g.account, g.bankCode, '', Math.round(g.finalC) / 100, '', g.tids.join(' - '), ''];
   });
+}
+function esAccKey_(a) { return String(a || '').replace(/[\s\u00A0\-]/g, '').toUpperCase(); }
+/** Groups for the bank file: [{bankCode, account, holder, holders[], tids[], finalC, lines[] (index into lines)}]. */
+function esBankGroups_(lines) {
+  var by = {}, out = [];
+  (lines || []).forEach(function (x, i) {
+    var acc = String(x.account).replace(/[\s\u00A0]/g, ''), k = String(x.bankCode || '').toUpperCase() + '|' + esAccKey_(acc);
+    var holder = String(x.holder || '').replace(/\s+/g, ' ').trim(), tid = String(x.tid || '');
+    var g = by[k];
+    if (!g) { g = by[k] = { bankCode: x.bankCode, account: acc, holder: holder, holders: [], tids: [], finalC: 0, lines: [] }; out.push(g); }
+    if (holder && g.holders.indexOf(holder) < 0) g.holders.push(holder);
+    if (!g.holder) g.holder = holder;
+    if (tid && g.tids.indexOf(tid) < 0) g.tids.push(tid);
+    g.finalC += Math.round(x.finalC);
+    g.lines.push(i);
+  });
+  return out;
 }
 
 /**
@@ -1260,7 +1280,7 @@ var api = {
   recsFromColumns: esRecsFromColumns_, markDuplicates: esMarkDuplicates_, tidIndex: esTidIndex_, tidDays: esTidDays_,
   unpaidOverview: esUnpaidOverview_, swapSuspects: esSwapSuspects_, checkDates: esCheckDates_, applyDateFixes: esApplyDateFixes_,
   issues: esIssues_, search: esSearch_, searchText: esSearchText_,
-  nextBatchId: esNextBatchId_, bankFileName: esBankFileName_, bankRows: esBankRows_, paidAdj: esPaidAdj_,
+  nextBatchId: esNextBatchId_, bankFileName: esBankFileName_, bankRows: esBankRows_, bankGroups: esBankGroups_, accKey: esAccKey_, paidAdj: esPaidAdj_,
   parseSalesGrid: esParseSalesGrid_, numToPlain: esNumToPlain_, cellKey: esCellKey_, todayKey: esTodayKey_
 };
 if (typeof module === 'object' && module.exports) module.exports = api;
