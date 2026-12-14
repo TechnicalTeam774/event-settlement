@@ -89,6 +89,9 @@ var ES_BANKS = [
 ["UB", "UBOEEGCXXXX", "The United Bank", "المصرف المتحد"]
 ];
 ES_BANKS.forEach(function (b) { ES_BANK_SEED.push([b[0], b[0]], [b[2], b[0]], [b[3], b[0]]); });
+// names Sales writes for these banks (Jimy, 14 Dec 2026)
+ES_BANK_SEED.push(['EG bank', 'EGB'], ['E-Bank', 'EDBE'], ['E Bank', 'EDBE'], ['EBank', 'EDBE'], ['Arab Bank', 'ARAB'],
+  ['Abu Dhabi Islamic Bank', 'ADIB']);
 var ES_SWIFT = {};
 ES_BANKS.forEach(function (b) { ES_SWIFT[b[0]] = b[1]; });
 
@@ -441,7 +444,7 @@ function esComputeLines_(lines, recs, ctx) {
   }
   var groups = {}, overlap = {}, sibling = {};
   lines.forEach(function (L) {
-    if (!L.done && L.tid && L.from && L.to) (groups[L.tid] = groups[L.tid] || []).push(L);
+    if (!L.done && !L.coveredBy && L.tid && L.from && L.to) (groups[L.tid] = groups[L.tid] || []).push(L);
   });
   Object.keys(groups).forEach(function (t) {
     var g = groups[t];
@@ -468,6 +471,14 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
   if (L.from && L.to && L.from > L.to) B.push('From is after To');
   if (L.to && L.to > ctx.todayKey) B.push('To date is in the future');
   if (overlapRows) B.push('Same TID with overlapping dates on line ' + overlapRows.join(', '));
+  if (L.monthNote) W.push(L.monthNote);
+  if (L.trimNote) W.push(L.trimNote);
+  if (L.coveredBy) {
+    res.status = 'ZERO';
+    res.notes = [{ k: 'W', t: 'All these days are already in line ' + L.coveredBy + ' (same TID, same account): counted there, not here' }];
+    res.notesText = '\u26A0 ' + res.notes[0].t;
+    return res;
+  }
   if (L.tid && !list.length) B.push('TID not found in RAW data');
   if (L.adjInvalid) B.push('Adjustment is not a number');
   else if (L.adjC !== 0 && !L.adjReason) B.push('Adjustment needs a reason');
@@ -1081,6 +1092,67 @@ function esNextBatchId_(ids, payKey) {
   return prefix + ('0' + (max + 1)).slice(-2);
 }
 
+/**
+ * Same TID on two lines whose dates overlap, paid to the same account: the line that starts first keeps the shared
+ * days, the later line starts the day after (10-13 Dec next to 26 Nov-10 Dec -> 11-13 Dec). A line fully inside
+ * another gets coveredBy and pays nothing. Different accounts are left alone (they stay blocked). Changes the lines;
+ * returns how many changed.
+ */
+function esTrimOverlaps_(lines) {
+  var by = {}, changed = 0;
+  lines.forEach(function (L) {
+    if (L.done || L.removed || L.coveredBy || !L.tid || !L.from || !L.to || L.from > L.to) return;
+    (by[L.tid] = by[L.tid] || []).push(L);
+  });
+  Object.keys(by).forEach(function (t) {
+    var g = by[t];
+    if (g.length < 2) return;
+    var acc = function (L) { return String(L.bankCode || '').toUpperCase() + '|' + esAccKey_(L.account); };
+    if (g.some(function (L) { return acc(L) !== acc(g[0]); })) return;
+    g.sort(function (a, b) { return (a.from - b.from) || (b.to - a.to) || (a.row - b.row); });
+    var maxTo = g[0].to, owner = g[0];
+    for (var i = 1; i < g.length; i++) {
+      var L = g[i];
+      if (L.from <= maxTo) {
+        changed++;
+        if (L.to <= maxTo) { L.coveredBy = owner.row; continue; }
+        L.trimNote = 'Starts ' + esKeyLabel_(esAddDays_(maxTo, 1)) + ', not ' + esKeyLabel_(L.from) + ': ' + esKeyLabel_(L.from) +
+          (L.from === maxTo ? '' : ' to ' + esKeyLabel_(maxTo)) + ' is paid in line ' + owner.row + ' (same TID, same account)';
+        L.from = esAddDays_(maxTo, 1);
+      }
+      if (L.to > maxTo) { maxTo = L.to; owner = L; }
+    }
+  });
+  return changed;
+}
+
+/**
+ * Lines whose written month has no transactions for their TID, while the same days in the month of the newest data
+ * have some ("10,11,12,13 September" meant December). Returns [{line, from, to, cnt}]; nothing is changed here.
+ */
+function esMonthFixes_(lines, recs, lastDataKey) {
+  if (!lastDataKey) return [];
+  var ld = esKeyParts_(lastDataKey), byTid = {};
+  recs.forEach(function (r) { if (r.tid && esCounts_(r) && !r.dupOf) (byTid[r.tid] = byTid[r.tid] || []).push(r); });
+  var out = [];
+  lines.forEach(function (L) {
+    if (L.done || L.removed || !L.parsedDates || !L.from || !L.to) return;
+    var f = esKeyParts_(L.from), t = esKeyParts_(L.to);
+    if (f.y === ld.y && f.m === ld.m) return;
+    if (f.y !== t.y || f.m !== t.m) return;
+    if (!esValidYMD_(ld.y, ld.m, f.d) || !esValidYMD_(ld.y, ld.m, t.d)) return;
+    var nf = esKey_(ld.y, ld.m, f.d), nt = esKey_(ld.y, ld.m, t.d);
+    if (nt > lastDataKey) return;
+    var list = byTid[L.tid] || [], now = 0, then = 0;
+    list.forEach(function (r) {
+      if (r.dateKey >= L.from && r.dateKey <= L.to) now++;
+      if (r.dateKey >= nf && r.dateKey <= nt) then++;
+    });
+    if (!now && then) out.push({ line: L, from: nf, to: nt, cnt: then });
+  });
+  return out;
+}
+
 /** Bank bulk file name, e.g. Event_01_Batch_23_Nov_2026. */
 function esBankFileName_(prefix, batchId, payKey) {
   var seq = String(batchId).split('-').pop(), p = esKeyParts_(payKey);
@@ -1088,14 +1160,22 @@ function esBankFileName_(prefix, batchId, payKey) {
 }
 
 /**
- * Bank file rows (without header). Lines paid to the same account (same bank code + account number, spaces and case
- * ignored) become ONE row with the summed amount; Comments lists their TIDs once each ("TID1 - TID2"). Rows keep the
- * order of first appearance. Returns rows [_, _, _, holder, account, code, _, amount, _, tids, _].
+ * Bank file rows (without header): one row per line (TID + its period), Comments = that TID. Rows of the same account
+ * (same bank code + account number, spaces and case ignored) sit under each other, in the order the account first
+ * appears (Jimy, 14 Dec). Returns rows [_, _, _, holder, account, code, _, amount, _, tid, _].
  */
 function esBankRows_(lines) {
-  return esBankGroups_(lines).map(function (g) {
-    return ['', '', '', g.holder, g.account, g.bankCode, '', Math.round(g.finalC) / 100, '', g.tids.join(' - '), ''];
+  return esBankOrder_(lines).map(function (i) {
+    var x = lines[i];
+    return ['', '', '', String(x.holder || '').replace(/\s+/g, ' ').trim(), String(x.account).replace(/[\s\u00A0]/g, ''), x.bankCode, '',
+      Math.round(x.finalC) / 100, '', x.tid, ''];
   });
+}
+/** Line indexes in bank file order: grouped by account, first appearance first. */
+function esBankOrder_(lines) {
+  var out = [];
+  esBankGroups_(lines).forEach(function (g) { out.push.apply(out, g.lines); });
+  return out;
 }
 function esAccKey_(a) { return String(a || '').replace(/[\s\u00A0\-]/g, '').toUpperCase(); }
 /** Groups for the bank file: [{bankCode, account, holder, holders[], tids[], finalC, lines[] (index into lines)}]. */
@@ -1280,7 +1360,7 @@ var api = {
   recsFromColumns: esRecsFromColumns_, markDuplicates: esMarkDuplicates_, tidIndex: esTidIndex_, tidDays: esTidDays_,
   unpaidOverview: esUnpaidOverview_, swapSuspects: esSwapSuspects_, checkDates: esCheckDates_, applyDateFixes: esApplyDateFixes_,
   issues: esIssues_, search: esSearch_, searchText: esSearchText_,
-  nextBatchId: esNextBatchId_, bankFileName: esBankFileName_, bankRows: esBankRows_, bankGroups: esBankGroups_, accKey: esAccKey_, paidAdj: esPaidAdj_,
+  nextBatchId: esNextBatchId_, bankFileName: esBankFileName_, bankRows: esBankRows_, bankGroups: esBankGroups_, bankOrder: esBankOrder_, trimOverlaps: esTrimOverlaps_, monthFixes: esMonthFixes_, accKey: esAccKey_, paidAdj: esPaidAdj_,
   parseSalesGrid: esParseSalesGrid_, numToPlain: esNumToPlain_, cellKey: esCellKey_, todayKey: esTodayKey_
 };
 if (typeof module === 'object' && module.exports) module.exports = api;

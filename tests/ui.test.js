@@ -150,16 +150,15 @@ server.listen(0, async function () {
     var f3 = await save(function () { return pg.click('.modal .foot .btn.primary'); });
     for (var w3 = 0; w3 < 30 && f3.length < 3; w3++) await pg.waitForTimeout(100);
     var bk3 = sheet(f3.filter(function (f) { return /_Batch_/.test(f); })[0]);
-    assert.strictEqual(bk3.length, 3, 'two bank rows: ' + JSON.stringify(bk3));
-    assert.strictEqual(String(bk3[1][4]), ACC); assert.strictEqual(bk3[1][9], T[0].tid + ' - ' + T[1].tid);
-    assert.strictEqual(Math.round(bk3[1][7] * 100), dm.a[0] + dm.b[0] + dm.c[0]);
-    assert.strictEqual(String(bk3[2][9]), T[2].tid); assert.strictEqual(Math.round(bk3[2][7] * 100), dm.d[0]);
+    assert.strictEqual(bk3.length, 5, 'one bank row per line: ' + JSON.stringify(bk3));
+    assert.deepStrictEqual(bk3.slice(1).map(function (r) { return [String(r[4]), String(r[9]), Math.round(r[7] * 100)]; }), [
+      [ACC, T[0].tid, dm.a[0]], [ACC, T[1].tid, dm.c[0]], [ACC, T[0].tid, dm.b[0]], ['9988776655', T[2].tid, dm.d[0]]], 'same account under each other');
     var cpF = f3.filter(function (f) { return /Cherry test - Settled_/.test(f); })[0];
     assert.ok(cpF, 'your sheet with amounts: ' + f3.join(', '));
     var cp = sheet(cpF);
     assert.deepStrictEqual(cp[0].slice(0, 7), grid[0]); assert.deepStrictEqual(cp[1].slice(0, 7), grid[1]);
     assert.deepStrictEqual(cp[1].slice(7), ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on', 'Bank file row', 'Note']);
-    [[2, dm.a, 1], [3, dm.c, 1], [4, dm.d, 2], [5, dm.b, 1]].forEach(function (x) {
+    [[2, dm.a, 1], [3, dm.c, 2], [4, dm.d, 4], [5, dm.b, 3]].forEach(function (x) {
       var r = cp[x[0]];
       assert.deepStrictEqual(r.slice(0, 7).map(String), grid[x[0]].map(String), 'row ' + x[0] + ' unchanged');
       assert.strictEqual(Math.round(r[7] * 100), x[1][0], 'row ' + x[0] + ' amount'); assert.strictEqual(r[8], x[1][1]);
@@ -167,7 +166,29 @@ server.listen(0, async function () {
     });
     var totRow = cp[cp.length - 1];
     assert.strictEqual(Math.round(totRow[7] * 100), sum4); assert.strictEqual(totRow[9], 'Total = bank file');
-    ok('Sales file with a TID twice (2 periods, ' + (dm.a[0] / 100) + ' + ' + (dm.b[0] / 100) + ') and 2 TIDs on one account: 1 bank row ' + (Math.round(bk3[1][7] * 100) / 100) + ', your sheet comes back with each line\'s own amount, total ' + (sum4 / 100) + ' = bank file');
+    ok('Sales file with a TID twice (2 periods, ' + (dm.a[0] / 100) + ' + ' + (dm.b[0] / 100) + ') and 2 TIDs on one account: 4 bank rows, same account under each other, your sheet comes back with each line\'s own amount, total ' + (sum4 / 100) + ' = bank file');
+
+    // a month Sales typed wrong: offered as the month of the newest data, changed only on the click
+    var wm = await pg.evaluate(function () {
+      var E = window.ESEngine, S = window.ESApp.state, p = E.keyParts(S.raw.lastDataKey), d = Math.min(p.d, 28);
+      var wrongM = p.m <= 3 ? p.m + 6 : p.m - 3;
+      return { d: d, m: p.m, wrong: E.MON[wrongM - 1], wrongFull: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][wrongM - 1],
+        key: E.key(p.y, p.m, d) };
+    });
+    var g2 = [['brand name', 'TID', 'Bank Name', 'Account Number', 'Holder Name', 'DATE'], [T[0].name, Number(T[0].tid), 'CIB', ACC, 'Same Owner', wm.d + ' ' + wm.wrongFull]];
+    var wb2 = X.utils.book_new(); X.utils.book_append_sheet(wb2, X.utils.aoa_to_sheet(g2), 'Sheet1');
+    var in2 = path.join(dir, 'Wrong month.xlsx'); fs.writeFileSync(in2, X.write(wb2, { type: 'buffer', bookType: 'xlsx' }));
+    await pg.setInputFiles('input[data-action="sales-file"]', in2);
+    await pg.waitForSelector('#monthfix');
+    var before2 = await pg.evaluate(function () { return window.ESApp.state.batch.lines[0].from; });
+    assert.notStrictEqual(before2, wm.key, 'not changed before the click');
+    await pg.click('[data-action="month-fix"]');
+    var after2 = await pg.evaluate(function () { var L = window.ESApp.state.batch.lines[0]; return [L.from, L.to, L.monthNote]; });
+    assert.deepStrictEqual(after2.slice(0, 2), [wm.key, wm.key]);
+    assert.ok(/Sales file says/.test(after2[2]));
+    assert.strictEqual(await pg.$('#monthfix'), null);
+    ok('wrong month (' + wm.wrong + ') is offered as the month of the newest data and changes only on "Read them as ..."');
+    await pg.click('[data-action="batch-clear"]'); await pg.waitForSelector('.modal'); await pg.click('.modal .foot .btn.danger, .modal .foot .btn.primary');
 
     // Settle a TID: the bank is typed by name; the code comes from the Swift list
     var c2 = await browser.newContext({ viewport: { width: 1360, height: 900 }, acceptDownloads: true });
