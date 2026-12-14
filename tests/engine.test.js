@@ -108,6 +108,23 @@ t('bank file rows: 11 columns, comment = TID, amounts in EGP', function () {
   assert.deepStrictEqual(rows[0], ['', '', '', 'Holder A', 'EG0001', 'NBE', '', 191790.39, '', '32036277170', '']);
 });
 
+t('bank file: same account = one row, summed; TID listed once; other accounts stay apart', function () {
+  var rows = E.bankRows([
+    { holder: 'Omar A', account: '100046481776', bankCode: 'CIB', finalC: 10000, tid: '111' },
+    { holder: 'Sara B', account: 'EG98 0003', bankCode: 'NBE', finalC: 250, tid: '222' },
+    { holder: 'Omar A', account: '1000 4648 1776', bankCode: 'cib', finalC: 5001, tid: '333' },
+    { holder: 'Omar A', account: '100046481776', bankCode: 'CIB', finalC: 99, tid: '111' },
+    { holder: 'Sara B', account: 'EG980003', bankCode: 'NBE', finalC: 1, tid: '444' },
+    { holder: 'Other', account: '100046481776', bankCode: 'NBE', finalC: 7, tid: '555' }
+  ]);
+  assert.strictEqual(rows.length, 3);
+  assert.deepStrictEqual(rows[0], ['', '', '', 'Omar A', '100046481776', 'CIB', '', 151, '', '111 - 333', '']);
+  assert.deepStrictEqual(rows[1], ['', '', '', 'Sara B', 'EG980003', 'NBE', '', 2.51, '', '222 - 444', '']);
+  assert.deepStrictEqual(rows[2], ['', '', '', 'Other', '100046481776', 'NBE', '', 0.07, '', '555', '']);
+  var total = rows.reduce(function (a, r) { return a + Math.round(r[7] * 100); }, 0);
+  assert.strictEqual(total, 10000 + 250 + 5001 + 99 + 1 + 7);
+});
+
 t('Finance breakdown per MID equals the bank total', function () {
   var m = E.midTotals([
     { finalC: 17000037, mid: 'MID-22915-309', trx: [{ mid: 'MID-22915-309', amtC: 17000037 }] },
