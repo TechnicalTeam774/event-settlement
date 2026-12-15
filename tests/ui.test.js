@@ -71,8 +71,13 @@ server.listen(0, async function () {
     await pg.click('[data-action="sales-sample"]');
     await pg.waitForSelector('[data-action="batch-draft"]');
     var ready = await pg.textContent('.fig .v');
-    var draft = await save(function () { return pg.click('[data-action="batch-draft"]'); });
-    assert.strictEqual(draft.length, 3, 'draft gives bank file, finance breakdown and the Sales sheet with amounts: ' + draft.join(', '));
+    var draft = [];
+    for (var kd of ['bank', 'finance', 'copy']) {
+      var one = await save(function () { return pg.click('[data-action="batch-draft"][data-kind="' + kd + '"]'); });
+      assert.strictEqual(one.length, 1, kd + ' button gives one file: ' + one.join(', '));
+      draft = draft.concat(one);
+    }
+    assert.ok(/_Batch_/.test(draft[0]) && /Event_Breakdown_/.test(draft[1]) && /DRAFT_amounts/.test(draft[2]), draft.join(', '));
     assert.ok(draft.every(function (f) { return /DRAFT_/.test(path.basename(f)); }));
     assert.ok(/nothing is marked paid/i.test(await pg.textContent('.alert')));
     var paidBefore = await pg.evaluate(function () { return document.querySelectorAll('.chip.DONE').length; });
@@ -80,7 +85,7 @@ server.listen(0, async function () {
     var dcopy = sheet(draft.filter(function (f) { return /DRAFT_amounts/.test(f); })[0]);
     assert.strictEqual(dcopy[0][8], 'Settlement amount');
     assert.ok(dcopy.slice(1, 15).every(function (r) { return /^(Not settled yet \(draft\)|Not settled: )/.test(r[12]); }), 'draft copy says not settled');
-    ok('Download files (not settled) gives three DRAFT files (bank, breakdown, Sales sheet with amounts) and marks nothing');
+    ok('Sales request: "Bank file", "Breakdown" and "Your sheet with amounts" each download one DRAFT file and mark nothing');
 
     await pg.click('[data-action="batch-pay"]');
     await pg.waitForSelector('.modal');
@@ -232,6 +237,74 @@ server.listen(0, async function () {
     assert.strictEqual(br[1][3], 'Test Holder'); assert.strictEqual(String(br[1][4]), '1485010284738200019');
     assert.strictEqual(br[1][5], 'NBE'); assert.strictEqual(String(br[1][9]), tidNow);
     ok('Settle a TID: bank typed as "الأهلي" goes in the bank file as NBE, comment = TID ' + tidNow + '; "Abu Dhabi" (two banks) blocks Mark paid');
+
+    // Undo right after Mark paid, on the same page
+    await p2.waitForSelector('[data-action="payout-undo"]');
+    var undoBatch = await p2.getAttribute('[data-action="payout-undo"]', 'data-batch');
+    await p2.click('[data-action="payout-undo"]');
+    await p2.waitForSelector('#undo-reason');
+    await p2.fill('#undo-reason', 'test undo');
+    await p2.click('.modal .foot .btn.danger');
+    await p2.waitForFunction(function (b) { var S = window.ESApp.state; return S.log.payouts.some(function (x) { return x.batch === b && x.status === 'REVERSED'; }); }, undoBatch);
+    var back = await p2.evaluate(function (tid) { return window.ESApp.state.raw.recs.filter(function (r) { return r.tid === tid && r.paidLabel && /Undo|REVERSED/.test(r.paidLabel); }).length; }, tidNow);
+    ok('Undo this payout right after Mark paid (' + undoBatch + ' is REVERSED in the log)');
+
+    // Bank file and Breakdown without marking anything; the date range stays for the next TID
+    var rngT = await p2.evaluate(function () { var E = window.ESEngine, t = window.ESApp.state.tid, f = E.addDays(t.to, -3); return [E.keyDMY(f < t.from ? t.from : f), E.keyDMY(t.to)]; });
+    await p2.fill('[data-bind="tid.from"]', rngT[0]); await p2.press('[data-bind="tid.from"]', 'Tab');
+    await p2.waitForSelector('[data-action="tid-bankfile"]');
+    var rng = await p2.evaluate(function () { var t = window.ESApp.state.tid; return [t.from, t.to]; });
+    var paidN0 = await p2.evaluate(function () { return window.ESApp.state.log.payouts.length; });
+    var dl = async function (sel) {
+      var got = []; var on = function (d) { got.push(d); }; p2.on('download', on);
+      await p2.click(sel);
+      for (var i = 0; i < 40 && !got.length; i++) await p2.waitForTimeout(100);
+      await p2.waitForTimeout(300); p2.off('download', on);
+      var out = []; for (var j = 0; j < got.length; j++) { var fp = path.join(dir, 'draft_' + got[j].suggestedFilename()); await got[j].saveAs(fp); out.push(fp); }
+      return out;
+    };
+    var bOnly = await dl('[data-action="tid-bankfile"]');
+    assert.strictEqual(bOnly.length, 1); assert.ok(/^draft_DRAFT_.*_Batch_/.test(path.basename(bOnly[0])), bOnly[0]);
+    var fOnly = await dl('[data-action="tid-finance"]');
+    assert.strictEqual(fOnly.length, 1); assert.ok(/DRAFT_Event_Breakdown_/.test(fOnly[0]), fOnly[0]);
+    var bfR = sheet(bOnly[0]), fw2 = X.read(fs.readFileSync(fOnly[0]), { type: 'buffer' });
+    var tabR = X.utils.sheet_to_json(fw2.Sheets[fw2.SheetNames[1]], { header: 1, defval: '' });
+    assert.strictEqual(Math.round(tabR[tabR.length - 1][12] * 100), Math.round(bfR[1][7] * 100), 'draft breakdown = draft bank file');
+    assert.strictEqual(await p2.evaluate(function () { return window.ESApp.state.log.payouts.length; }), paidN0, 'nothing written');
+    var other = await p2.evaluate(function (tid) { return Object.keys(window.ESApp.state.idx).filter(function (k) { return k !== tid && window.ESApp.state.idx[k].unpaidN; })[0]; }, tidNow);
+    await p2.fill('#tid-input', other); await p2.press('#tid-input', 'Tab');
+    await p2.waitForFunction(function (o) { return window.ESApp.state.tid.tid === o; }, other);
+    assert.deepStrictEqual(await p2.evaluate(function () { var t = window.ESApp.state.tid; return [t.from, t.to]; }), rng, 'same dates for the next TID');
+    ok('Settle a TID: "Bank file" and "Breakdown" download drafts without marking anything; the dates stay for the next TID');
+
+    // up to 10 TIDs by hand in the Sales request, each with its own dates
+    await p2.click('[data-action="go"][data-view="batch"]');
+    await p2.waitForSelector('#manual');
+    var picks = await p2.evaluate(function () {
+      var S = window.ESApp.state, E = window.ESEngine;
+      return Object.keys(S.idx).filter(function (k) { return S.idx[k].unpaidN; }).slice(0, 3).map(function (k) { return { tid: k, from: E.keyDMY(S.idx[k].firstUnpaid), to: E.keyDMY(S.idx[k].lastUnpaid) }; });
+    });
+    for (var mi = 0; mi < picks.length; mi++) {
+      await p2.fill('[data-bind="man.tid.' + mi + '"]', picks[mi].tid); await p2.press('[data-bind="man.tid.' + mi + '"]', 'Tab');
+      await p2.fill('[data-bind="man.from.' + mi + '"]', picks[mi].from); await p2.press('[data-bind="man.from.' + mi + '"]', 'Tab');
+      await p2.fill('[data-bind="man.to.' + mi + '"]', picks[mi].to); await p2.press('[data-bind="man.to.' + mi + '"]', 'Tab');
+      await p2.fill('[data-bind="man.holder.' + mi + '"]', 'Holder ' + mi); await p2.press('[data-bind="man.holder.' + mi + '"]', 'Tab');
+      await p2.fill('[data-bind="man.account.' + mi + '"]', '1000' + mi); await p2.press('[data-bind="man.account.' + mi + '"]', 'Tab');
+      await p2.fill('[data-bind="man.bankName.' + mi + '"]', 'CIB'); await p2.press('[data-bind="man.bankName.' + mi + '"]', 'Tab');
+    }
+    assert.strictEqual(await p2.locator('#manual tbody tr').count(), 10);
+    await p2.click('[data-action="man-add"]');
+    await p2.waitForFunction(function () { return window.ESApp.state.batch.lines.length >= 3; });
+    var ml = await p2.evaluate(function () { var E = window.ESEngine; return window.ESApp.state.batch.lines.map(function (l) { return [l.tid, E.keyDMY(l.from), E.keyDMY(l.to), l.bankCode]; }); });
+    assert.deepStrictEqual(ml.slice(-3), picks.map(function (x) { return [x.tid, x.from, x.to, 'CIB']; }));
+    var bm = await (async function () {
+      var got = []; var on = function (d) { got.push(d); }; p2.on('download', on);
+      await p2.click('[data-action="batch-draft"][data-kind="bank"]');
+      for (var i = 0; i < 40 && !got.length; i++) await p2.waitForTimeout(100);
+      p2.off('download', on); var fp = path.join(dir, 'man_' + got[0].suggestedFilename()); await got[0].saveAs(fp); return sheet(fp);
+    })();
+    assert.ok(bm.length >= 2 && bm.slice(1).every(function (r) { return r[5] === 'CIB'; }), JSON.stringify(bm));
+    ok('Sales request: ' + picks.length + ' TIDs added by hand (10 rows), each with its own dates; "Bank file" alone downloads without Settle');
     await c2.close();
 
     await pg.setViewportSize({ width: 412, height: 900 });
