@@ -250,7 +250,7 @@ server.listen(0, async function () {
     ok('Undo this payout right after Mark paid (' + undoBatch + ' is REVERSED in the log)');
 
     // Bank file and Breakdown without marking anything; the date range stays for the next TID
-    var rngT = await p2.evaluate(function () { var E = window.ESEngine, t = window.ESApp.state.tid, f = E.addDays(t.to, -3); return [E.keyDMY(f < t.from ? t.from : f), E.keyDMY(t.to)]; });
+    var rngT = await p2.evaluate(function () { var E = window.ESEngine, t = window.ESApp.state.tid, f = E.addDays(t.to, t.from === E.addDays(t.to, -3) ? -4 : -3); return [E.keyDMY(f), E.keyDMY(t.to)]; });
     await p2.fill('[data-bind="tid.from"]', rngT[0]); await p2.press('[data-bind="tid.from"]', 'Tab');
     await p2.waitForSelector('[data-action="tid-bankfile"]');
     var rng = await p2.evaluate(function () { var t = window.ESApp.state.tid; return [t.from, t.to]; });
@@ -278,8 +278,10 @@ server.listen(0, async function () {
     ok('Settle a TID: "Bank file" and "Breakdown" download drafts without marking anything; the dates stay for the next TID');
 
     // up to 10 TIDs by hand in the Sales request, each with its own dates
-    await p2.click('[data-action="go"][data-view="batch"]');
-    await p2.waitForSelector('#manual');
+    await p2.click('[data-action="go"][data-view="tid"]');
+    await p2.click('[data-action="go-manual"]');
+    await p2.waitForSelector('#manual[open]');
+    assert.ok(await p2.evaluate(function () { return document.activeElement && document.activeElement.getAttribute('data-bind') === 'man.tid.0'; }), 'cursor in the first TID box');
     var picks = await p2.evaluate(function () {
       var S = window.ESApp.state, E = window.ESEngine;
       return Object.keys(S.idx).filter(function (k) { return S.idx[k].unpaidN; }).slice(0, 3).map(function (k) { return { tid: k, from: E.keyDMY(S.idx[k].firstUnpaid), to: E.keyDMY(S.idx[k].lastUnpaid) }; });
@@ -304,7 +306,7 @@ server.listen(0, async function () {
       p2.off('download', on); var fp = path.join(dir, 'man_' + got[0].suggestedFilename()); await got[0].saveAs(fp); return sheet(fp);
     })();
     assert.ok(bm.length >= 2 && bm.slice(1).every(function (r) { return r[5] === 'CIB'; }), JSON.stringify(bm));
-    ok('Sales request: ' + picks.length + ' TIDs added by hand (10 rows), each with its own dates; "Bank file" alone downloads without Settle');
+    ok('"Several TIDs" on Settle a TID opens the hand table; ' + picks.length + ' TIDs added by hand (10 rows), each with its own dates; "Bank file" alone downloads without Settle');
     await c2.close();
 
     await pg.setViewportSize({ width: 412, height: 900 });
