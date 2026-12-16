@@ -392,7 +392,8 @@ function viewTid() {
   h += '<div class="panel"><div class="row"><label class="field grow"><span>TID</span>' +
     '<input class="big id" id="tid-input" list="tidlist" autocomplete="off" spellcheck="false" placeholder="Type or paste a TID" value="' + esc(t.input) + '"></label>' +
     '<datalist id="tidlist">' + opts + '</datalist>' +
-    (t.tid ? '<button class="btn" data-action="tid-clear">Clear</button>' : '') + '</div>';
+    (t.tid ? '<button class="btn" data-action="tid-clear">Clear</button>' : '') +
+    '<button class="btn" data-action="go-manual" title="Type up to ' + MANUAL_MAX + ' TIDs, each with its own dates">Several TIDs</button></div>';
   if (t.input && !info) h += '<p class="muted small">No transactions for TID ' + esc(t.input) + ' in RAW data.</p>';
   if (info) {
     var lp = lastPayout(t.tid);
@@ -751,7 +752,7 @@ function manualPanel(open) {
       (ph ? ' placeholder="' + esc(ph) + '"' : '') + (f === 'tid' ? ' list="tidlist" inputmode="numeric" style="width:130px"' : f === 'bankName' ? ' list="banknames" dir="auto" style="width:150px"' : ' dir="auto" style="width:130px"') + '>';
   };
   var opts = Object.keys(S.idx).sort().map(function (k) { return '<option value="' + esc(k) + '">'; }).join('');
-  return '<details class="panel more-box" id="manual"' + (open || used ? ' open' : '') + '><summary><b>Add TIDs by hand</b> <span class="small muted">(up to ' + MANUAL_MAX +
+  return '<details class="panel more-box" id="manual" open><summary><b>Add TIDs by hand</b> <span class="small muted">(up to ' + MANUAL_MAX +
     ', each with its own dates' + (sr ? '; empty dates = ' + esc(E.keyLabel(sr.from)) + ' to ' + esc(E.keyLabel(sr.to)) : '') + ')</span></summary>' +
     '<datalist id="tidlist">' + opts + '</datalist>' +
     '<div class="tablewrap" style="max-height:none"><table class="t"><thead><tr><th>#</th><th>TID</th><th>From</th><th>To</th><th>Brand</th><th>Account holder</th>' +
@@ -1642,6 +1643,11 @@ root.addEventListener('click', function (e) {
     case 'tid-bankfile': tidDraft('bank'); break;
     case 'tid-finance': tidDraft('finance'); break;
     case 'man-add': manualAdd(); break;
+    case 'go-manual': {
+      go('batch');
+      var mp = $('#manual'); if (mp) { mp.open = true; mp.scrollIntoView({ block: 'start' }); var f0 = mp.querySelector('[data-bind="man.tid.0"]'); if (f0) f0.focus(); }
+      break;
+    }
     case 'man-clear': S.manual = null; renderView(); break;
     case 'tid-breakdown': if (S.tid.from && S.tid.to) (el.getAttribute('data-mode') === 'sales' ? tidSalesBreakdown() : tidBreakdown()); else toast('Pick the dates first.', true); break;
     case 'tid-to-batch': {
