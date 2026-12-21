@@ -162,7 +162,7 @@ server.listen(0, async function () {
     assert.ok(cpF, 'your sheet with amounts: ' + f3.join(', '));
     var cp = sheet(cpF);
     assert.deepStrictEqual(cp[0].slice(0, 7), grid[0]); assert.deepStrictEqual(cp[1].slice(0, 7), grid[1]);
-    assert.deepStrictEqual(cp[1].slice(7), ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on', 'Bank file row', 'Note']);
+    assert.deepStrictEqual(cp[1].slice(7), ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on', 'Bank file row', 'Note', 'Check (Sales amount)']);
     [[2, dm.a, 1], [3, dm.c, 2], [4, dm.d, 4], [5, dm.b, 3]].forEach(function (x) {
       var r = cp[x[0]];
       assert.deepStrictEqual(r.slice(0, 7).map(String), grid[x[0]].map(String), 'row ' + x[0] + ' unchanged');
@@ -172,6 +172,24 @@ server.listen(0, async function () {
     var totRow = cp[cp.length - 1];
     assert.strictEqual(Math.round(totRow[7] * 100), sum4); assert.strictEqual(totRow[9], 'Total = bank file');
     ok('Sales file with a TID twice (2 periods, ' + (dm.a[0] / 100) + ' + ' + (dm.b[0] / 100) + ') and 2 TIDs on one account: 4 bank rows, same account under each other, your sheet comes back with each line\'s own amount, total ' + (sum4 / 100) + ' = bank file');
+
+    // Sales wrote amounts for days that are now paid: check for today's payout date, nothing left to pay
+    var g3 = [['Brand', 'TID', 'From', 'To', 'Settlement Amount'],
+      [T[0].name, Number(T[0].tid), dm.d1, dm.d2, (dm.a[0] + dm.b[0]) / 100],
+      [T[1].name, Number(T[1].tid), dm.d1, dm.d2, (dm.c[0] + 100) / 100]];
+    var wb3 = X.utils.book_new(); X.utils.book_append_sheet(wb3, X.utils.aoa_to_sheet(g3), 'Summary');
+    var in3 = path.join(dir, 'Sales check.xlsx'); fs.writeFileSync(in3, X.write(wb3, { type: 'buffer', bookType: 'xlsx' }));
+    await pg.setInputFiles('input[data-action="sales-file"]', in3);
+    await pg.waitForFunction(function () { return /Sales check/.test(document.body.textContent); });
+    assert.ok(/1 \/ 2/.test(await pg.textContent('.figures')), 'one of two Sales amounts right');
+    var ck = await save(function () { return pg.click('[data-action="batch-draft"][data-kind="copy"]'); });
+    var c3 = sheet(ck[0]);
+    assert.strictEqual(c3[0][12], 'Check (Sales amount)');
+    assert.strictEqual(c3[1][12], 'OK');
+    assert.ok(/^Wrong: Sales wrote [\d,.]+, right amount is [\d,.]+ \(difference 1\.00\)/.test(c3[2][12]), c3[2][12]);
+    assert.ok(/1 OK, 1 Wrong/.test(c3[c3.length - 1][12]), JSON.stringify(c3[c3.length - 1]));
+    ok('Sales amount check: money paid on the payout date counts, a wrong amount is marked Wrong with the difference, in your sheet\'s "Check" column');
+    await pg.click('[data-action="batch-clear"]'); await pg.waitForSelector('.modal'); await pg.click('.modal .foot .btn.danger, .modal .foot .btn.primary');
 
     // a month Sales typed wrong: offered as the month of the newest data, changed only on the click
     var wm = await pg.evaluate(function () {

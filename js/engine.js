@@ -568,8 +568,9 @@ function esComputeLine_(L, list, overlapRows, siblingRows, ctx) {
   if (siblingRows) I.push('Same TID also on line ' + siblingRows.join(', ') + ' (other dates)');
 
   res.finalC = res.amtC + (L.adjInvalid ? 0 : L.adjC);
-  if (L.salesAmtC !== null && L.salesAmtC !== undefined && L.from && L.to && list.length && L.salesAmtC !== res.finalC) {
-    W.push('Sales file says ' + esFmtC_(L.salesAmtC) + ', the tool counts ' + esFmtC_(res.finalC) + ' (difference ' + esFmtC_(res.finalC - L.salesAmtC) + ')');
+  if (L.salesAmtC !== null && L.salesAmtC !== undefined && L.from && L.to) {
+    res.check = esCheckSales_(L, list, ctx.checkKey || ctx.todayKey);
+    if (!res.check.ok) W.push('Sales amount check: ' + res.check.text);
   }
   if (!B.length && res.finalC > 0 && !L.noBank) {
     if (!L.bankCode) B.push('Bank "' + L.bankName + '" has no code. Pick the code or add it in the Banks tab');
@@ -1092,6 +1093,46 @@ function esNextBatchId_(ids, payKey) {
   return prefix + ('0' + (max + 1)).slice(-2);
 }
 
+/** Payout date of a Settleted label, also when typed loosely ("21-Dec-26", "21-Dec 206"): day + month, year guessed. */
+function esLooseKey_(label, refKey) {
+  var k = esParseTextDate_(String(label || ''), 'DMY');
+  if (k) return k;
+  var m = /(\d{1,2})[\s\-\/.]*([A-Za-z]{3})/.exec(String(label || ''));
+  if (!m) return null;
+  var mi = ES_MON.map(function (x) { return x.toLowerCase(); }).indexOf(m[2].toLowerCase());
+  if (mi < 0) return null;
+  var ref = esKeyParts_(refKey), y = ref.y, d = Number(m[1]);
+  if (!esValidYMD_(y, mi + 1, d)) return null;
+  var k2 = esKey_(y, mi + 1, d);
+  return k2 > refKey ? (esValidYMD_(y - 1, mi + 1, d) ? esKey_(y - 1, mi + 1, d) : null) : k2;
+}
+
+/**
+ * Is the amount Sales wrote right for the line's dates on the check date (the payout date)? The right amount is the
+ * money in these dates that was NOT paid before that date: paid on the check date + still unpaid. Money paid earlier
+ * never counts again. Returns {ok, salesC, rightC, sameDayC, unpaidC, earlierC, earlier: ['14-Dec 2026', ...], text}.
+ */
+function esCheckSales_(L, list, checkKey) {
+  var out = { salesC: L.salesAmtC, rightC: 0, sameDayC: 0, unpaidC: 0, earlierC: 0, earlier: [], ok: false, text: '' }, lab = {};
+  list.forEach(function (r) {
+    if (r.dupOf || !esCounts_(r) || !(r.dateKey >= L.from && r.dateKey <= L.to)) return;
+    if (!r.paid) { out.unpaidC += r.amtC; return; }
+    var pk = r.paidKey || esLooseKey_(r.paidLabel, checkKey);
+    if (pk === checkKey) out.sameDayC += r.amtC;
+    else { out.earlierC += r.amtC; lab[r.paidLabel] = 1; }
+  });
+  out.earlier = Object.keys(lab);
+  out.rightC = out.sameDayC + out.unpaidC + (L.adjInvalid ? 0 : (L.adjC || 0));
+  out.ok = out.salesC === out.rightC;
+  var parts = [];
+  if (out.earlierC) parts.push(esFmtC_(out.earlierC) + ' was already paid on ' + out.earlier.join(', '));
+  if (out.unpaidC) parts.push(esFmtC_(out.unpaidC) + ' is still unpaid (0)');
+  out.text = out.ok ? 'OK' : 'Wrong: Sales wrote ' + esFmtC_(out.salesC) + ', right amount is ' + esFmtC_(out.rightC) +
+    ' (difference ' + esFmtC_(out.salesC - out.rightC) + ')' + (parts.length ? '. ' + parts.join('; ') : '');
+  if (out.ok && out.unpaidC) out.text = 'OK, but ' + esFmtC_(out.unpaidC) + ' of it is still unpaid (0)';
+  return out;
+}
+
 /**
  * Same TID on two lines whose dates overlap, paid to the same account: the line that starts first keeps the shared
  * days, the later line starts the day after (10-13 Dec next to 26 Nov-10 Dec -> 11-13 Dec). A line fully inside
@@ -1360,7 +1401,7 @@ var api = {
   recsFromColumns: esRecsFromColumns_, markDuplicates: esMarkDuplicates_, tidIndex: esTidIndex_, tidDays: esTidDays_,
   unpaidOverview: esUnpaidOverview_, swapSuspects: esSwapSuspects_, checkDates: esCheckDates_, applyDateFixes: esApplyDateFixes_,
   issues: esIssues_, search: esSearch_, searchText: esSearchText_,
-  nextBatchId: esNextBatchId_, bankFileName: esBankFileName_, bankRows: esBankRows_, bankGroups: esBankGroups_, bankOrder: esBankOrder_, trimOverlaps: esTrimOverlaps_, monthFixes: esMonthFixes_, accKey: esAccKey_, paidAdj: esPaidAdj_,
+  nextBatchId: esNextBatchId_, bankFileName: esBankFileName_, bankRows: esBankRows_, bankGroups: esBankGroups_, bankOrder: esBankOrder_, trimOverlaps: esTrimOverlaps_, checkSales: esCheckSales_, looseKey: esLooseKey_, monthFixes: esMonthFixes_, accKey: esAccKey_, paidAdj: esPaidAdj_,
   parseSalesGrid: esParseSalesGrid_, numToPlain: esNumToPlain_, cellKey: esCellKey_, todayKey: esTodayKey_
 };
 if (typeof module === 'object' && module.exports) module.exports = api;
