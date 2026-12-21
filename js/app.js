@@ -84,7 +84,7 @@ function dateCellInput(bind, key) {
   return '<input type="text" inputmode="numeric" autocomplete="off" placeholder="dd/mm/yyyy" data-bind="' + bind + '" data-date="1" value="' +
     E.keyDMY(key) + '" style="width:92px" title="' + esc(key ? weekday(key) + ' ' + E.keyLabel(key) : '') + '">';
 }
-function ctx() { return { todayKey: S.today, lastDataKey: S.raw.lastDataKey, paidAdj: E.paidAdj(S.log.payouts) }; }
+function ctx() { return { todayKey: S.today, lastDataKey: S.raw.lastDataKey, paidAdj: E.paidAdj(S.log.payouts), checkKey: S.batch.payKey || S.today }; }
 function notesHtml(notes) {
   if (!notes || !notes.length) return '';
   return '<ul class="notes">' + notes.map(function (n) { return '<li class="' + n.k + '">' + esc(n.t) + '</li>'; }).join('') + '</ul>';
@@ -723,11 +723,16 @@ function viewBatch() {
     (s.BLOCK ? '<div class="fig"><div class="v neg">' + s.BLOCK + '</div><div class="l">Blocked</div></div>' : '') +
     (s.ZERO ? '<div class="fig"><div class="v">' + s.ZERO + '</div><div class="l">Nothing to pay</div></div>' : '') +
     (s.DONE ? '<div class="fig paid"><div class="v">' + s.DONE + '</div><div class="l">Already paid here</div></div>' : '') +
+    (function () {
+      var ck = res.filter(function (r) { return r.check; }), bad = ck.filter(function (r) { return !r.check.ok; }).length;
+      return ck.length ? '<div class="fig"><div class="v' + (bad ? ' neg' : '') + '">' + (ck.length - bad) + ' / ' + ck.length + '</div><div class="l">Sales amounts right for ' +
+        esc(E.keyLabel(b.payKey)) + (bad ? ', ' + bad + ' wrong' : '') + '</div></div>' : '';
+    })() +
     '</div>' +
     dateField('Payout date', 'batch.payKey', b.payKey) +
     '<button class="btn" data-action="batch-draft" data-kind="bank"' + (s.payN ? '' : ' disabled') + ' title="Bank file for the ready lines. Nothing is marked paid.">Bank file</button>' +
     '<button class="btn" data-action="batch-draft" data-kind="finance"' + (s.payN ? '' : ' disabled') + ' title="Finance tab + one tab per line. Nothing is marked paid.">Breakdown</button>' +
-    (b.src ? '<button class="btn" data-action="batch-draft" data-kind="copy"' + (s.payN ? '' : ' disabled') + ' title="Your Sales sheet with the amount of every line">Your sheet with amounts</button>' : '') +
+    (b.src ? '<button class="btn" data-action="batch-draft" data-kind="copy" title="Your Sales sheet with the amount of every line and the check of the amount Sales wrote">Your sheet with amounts + check</button>' : '') +
     '<button class="btn primary" data-action="batch-pay"' + (s.payN ? '' : ' disabled') + '>Settle: mark paid</button></div>' +
     '<div class="row" style="margin-top:8px"><button class="btn" data-action="batch-breakdown" data-mode="sales">Breakdown for Sales</button>' +
     '<button class="btn" data-action="batch-breakdown" data-mode="ops">Breakdown for Operations</button></div>' +
@@ -810,8 +815,8 @@ function batchRow(r, i) {
   }
   var bank = L.bankCode ? '<b>' + esc(L.bankCode) + '</b>' + bankName
     : '<div class="small neg" dir="auto">' + esc(L.bankName || 'No bank') + '</div>' + bankSelect('line.bankCode.' + idx, '');
-  var salesDiff = L.salesAmtC !== null && L.salesAmtC !== undefined && L.salesAmtC !== r.finalC
-    ? '<div class="small" style="color:var(--due)" title="Amount written in the Sales file">Sales file: ' + E.fmtC(L.salesAmtC) + '</div>' : '';
+  var salesDiff = r.check ? '<div class="small ' + (r.check.ok ? 'ok-text' : 'neg') + '" title="Amount written in the Sales file, checked for ' + esc(E.keyLabel(S.batch.payKey)) + '">Sales: ' +
+    E.fmtC(L.salesAmtC) + (r.check.ok ? ' OK' : ', right ' + E.fmtC(r.check.rightC)) + '</div>' : '';
   var adjOpen = L.adjText || L.adjReason;
   return '<tr><td class="muted">' + L.row + '</td><td style="min-width:150px">' + vendor + '</td>' +
     '<td style="min-width:200px"><div class="small">' + esc(L.daysText || '') + '</div><div class="row" style="gap:4px;flex-wrap:nowrap;margin-top:3px">' +
@@ -1351,14 +1356,14 @@ function groupNote(lines) {
  * its transactions, the dates counted, when it was settled, and its row in the bank file. results: every line of the
  * request (before settling); paid: the lines in the bank file; batchId null = draft (nothing settled).
  */
-var COPY_HEAD = ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on', 'Bank file row', 'Note'];
+var COPY_HEAD = ['Settlement amount', 'Transactions', 'From', 'To', 'Settled on', 'Bank file row', 'Note', 'Check (Sales amount)'];
 function salesCopy(results, paid, batchId, payKey) {
   var src = S.batch.src;
   if (!src) return Promise.resolve({ ok: false, html: 'Open the Sales file again to get your sheet with the amounts.' });
   var paidBy = {}, bankRow = {};
   paid.forEach(function (r) { paidBy[r.line.row] = r; });
   E.bankOrder(paid.map(bankLineOf)).forEach(function (i, pos) { bankRow[paid[i].line.row] = pos + 1; });
-  var out = [], sumC = 0, sumN = 0;
+  var out = [], sumC = 0, sumN = 0, okN = 0, badN = 0;
   results.forEach(function (r) {
     var L = r.line;
     if (!L.srcRow) return;
@@ -1375,6 +1380,9 @@ function salesCopy(results, paid, batchId, payKey) {
       v = ['', r.cnt || '', L.from ? E.keyLabel(L.from) : '', L.to ? E.keyLabel(L.to) : '', 'Not settled: ' + (STATUS_TEXT[r.status] || r.status), '',
         r.notes.filter(function (n) { return n.k !== 'I'; }).map(function (n) { return n.t; }).join('. ')];
     }
+    v[6] = String(v[6] || '').split('. ').filter(function (t) { return t && t.indexOf('Sales amount check:') !== 0; }).join('. ');
+    v[7] = r.check ? r.check.text : '';
+    if (r.check) { if (r.check.ok) okN++; else badN++; }
     out.push({ srcRow: L.srcRow, v: v });
   });
   var inSheet = paid.filter(function (r) { return r.line.srcRow; }), byHand = paid.length - inSheet.length;
@@ -1393,23 +1401,26 @@ function salesCopy(results, paid, batchId, payKey) {
     out.forEach(function (o) { var r = r0 + o.srcRow - 1; o.v.forEach(function (v, j) { put(r, j, v); }); if (r > lastR) lastR = r; });
     var tr = lastR + 2;
     put(tr, 0, sumC / 100); put(tr, 1, sumN); put(tr, 2, 'Total = bank file');
+    if (okN || badN) put(tr, 7, 'Checked for ' + E.keyLabel(payKey) + ': ' + okN + ' OK, ' + badN + ' Wrong');
     rg.e.c = c0 + COPY_HEAD.length - 1; rg.e.r = tr;
     ws['!ref'] = X.utils.encode_range(rg);
     var cols = ws['!cols'] || [];
-    [16, 12, 12, 12, 30, 12, 40].forEach(function (w, j) { cols[c0 + j] = { wch: w }; });
+    [16, 12, 12, 12, 30, 12, 40, 60].forEach(function (w, j) { cols[c0 + j] = { wch: w }; });
     ws['!cols'] = cols;
     var base = String(src.name || 'Sales request').replace(/\.(xlsx|xls|csv)$/i, '');
     var tag = batchId ? 'Settled_' + E.keyDMY(payKey).replace(/\//g, '-') : 'DRAFT_amounts';
     X.writeFile(wb, (base + ' - ' + tag).replace(/[\\/:*?"<>|]+/g, '_') + '.xlsx', { bookType: 'xlsx' });
     return { ok: true, html: 'Your sheet downloaded with the amount of every line (' + plural(out.length, 'line') + ', total ' + esc(E.fmtC(sumC)) + ' EGP = ' +
-      (byHand ? 'bank file without the ' + plural(byHand, 'line') + ' added by hand' : 'bank file') + ').' };
+      (okN || badN ? '' : '') +
+      (byHand ? 'bank file without the ' + plural(byHand, 'line') + ' added by hand' : 'bank file') + ').' +
+      (okN || badN ? ' Sales amount check for ' + esc(E.keyLabel(payKey)) + ': <b>' + okN + ' OK, ' + badN + ' Wrong</b> (column "Check").' : '') };
   }).catch(function (e) { return { ok: false, html: esc(e.message) }; });
 }
 
 /** Draft files for the ready lines: nothing is written to the sheets. kind: bank | finance | copy (none = all three). */
 function batchDraft(kind) {
   var b = S.batch, elig = (b.results || []).filter(E.eligible);
-  if (!elig.length) return;
+  if (!elig.length && kind !== 'copy') return;
   var noBank = elig.filter(function (r) { return r.line.noBank || !r.line.bankCode; });
   if (noBank.length && kind !== 'copy') { toast('Some ready lines have no bank details: line ' + noBank.map(function (r) { return r.line.row; }).join(', ') + '.', true); return; }
   var lines = elig.map(bankLineOf), parts = [];
@@ -1791,7 +1802,7 @@ root.addEventListener('change', function (e) {
     }
     return;
   } else if (p[0] === 'batch') {
-    S.batch.payKey = dk || S.today; renderView();
+    S.batch.payKey = dk || S.today; recomputeBatch(); renderView();
   } else if (p[0] === 'line') {
     var L = S.batch.lines[Number(p[2])];
     if (!L) return;

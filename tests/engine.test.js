@@ -75,7 +75,7 @@ t('wrong month in the Sales file is flagged with the month that has the money', 
   var r = E.computeLines([L], raw.recs, { todayKey: 20261211, lastDataKey: raw.lastDataKey, paidAdj: {} })[0];
   assert.strictEqual(r.finalC, 0);
   assert.ok(r.notes.some(function (x) { return x.k === 'W' && /03-Dec-2026 to 05-Dec-2026 has 1 unpaid trx \(500\.00\)/.test(x.t); }));
-  assert.ok(r.notes.some(function (x) { return x.k === 'W' && /Sales file says 500\.00, the tool counts 0\.00/.test(x.t); }));
+  assert.ok(r.notes.some(function (x) { return x.k === 'W' && /Sales amount check: Wrong: Sales wrote 500\.00, right amount is 0\.00/.test(x.t); }));
 });
 
 t('Sales sheet: banks in English or Arabic, wallets, amount column without a header', function () {
@@ -156,6 +156,21 @@ t('"10,11,12,13 September" with money only in December: offered as December, not
   var fx = E.monthFixes(lines, recs, 20261213);
   assert.deepStrictEqual(fx.map(function (x) { return [x.line.tid, x.from, x.to]; }), [['1', 20261210, 20261213]]);
   assert.strictEqual(lines[0].from, 20260910);
+});
+
+t('Sales amount check: money paid before the check date never counts; paid that day (even typed "21-Dec-26") + unpaid does', function () {
+  var mk = function (k, c, lab) { return { tid: '76', dateKey: k, amtC: c, status: 'Approved', type: 'PAYMENT', paid: !!lab, paidLabel: lab || '', paidKey: lab ? E.parseTextDate(lab, 'DMY') : null }; };
+  var list = [mk(20261126, 10000, '30-Nov 2026'), mk(20261210, 5000, '14-Dec 2026'), mk(20261218, 700, '21-Dec 2026'), mk(20261219, 300, '21-Dec-26'),
+    mk(20261219, 50, '21-Dec 206'), mk(20261220, 25), mk(20261221, 999)];
+  var L = { from: 20261126, to: 20261220, salesAmtC: 16075, adjC: 0 };
+  var c = E.checkSales(L, list, 20261221);
+  assert.deepStrictEqual([c.ok, c.rightC, c.sameDayC, c.unpaidC, c.earlierC], [false, 1075, 1050, 25, 15000]);
+  assert.ok(/Sales wrote 160\.75, right amount is 10\.75 \(difference 150\.00\)\. 150\.00 was already paid on 30-Nov 2026, 14-Dec 2026; 0\.25 is still unpaid/.test(c.text), c.text);
+  L.salesAmtC = 1075;
+  c = E.checkSales(L, list, 20261221);
+  assert.ok(c.ok && /^OK, but 0\.25/.test(c.text), c.text);
+  assert.strictEqual(E.looseKey('21-Dec 206', 20261221), 20261221);
+  assert.strictEqual(E.looseKey('30-Dec', 20261221), 20251230);
 });
 
 t('Finance breakdown per MID equals the bank total', function () {
