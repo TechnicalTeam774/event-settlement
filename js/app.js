@@ -160,14 +160,16 @@ function done() { var b = $('#busy'); if (b) b.hidden = true; }
 /* ------------------------------------------------------------------ */
 function readConfig() {
   var cfg = lsGet('es.cfg') || {};
-  var p = new URLSearchParams(location.hash.slice(1)), got = false;
+  var p = new URLSearchParams(location.hash.slice(1)), next = Object.assign({}, cfg), had = false, bad = false, got = false;
   [['s', 'sheetId'], ['l', 'logId']].forEach(function (x) {
-    var v = p.get(x[0]);
-    if (v) { cfg[x[1]] = v.trim(); got = true; }
+    var v = (p.get(x[0]) || '').trim(); if (!v) return;
+    had = true;
+    if (!/^[\w-]{20,100}$/.test(v)) bad = true; else if (v !== cfg[x[1]]) { next[x[1]] = v; got = true; }
   });
-  if (got) {
-    lsSet('es.cfg', cfg);
-    history.replaceState(null, '', location.pathname + location.search);
+  if (had) history.replaceState(null, '', location.pathname + location.search);
+  /* the payout amounts and bank accounts come from these sheets: a link never swaps a working setup by itself */
+  if (got && !bad && (!(cfg.sheetId || cfg.logId) || confirm('This link changes the sheets payouts are read from.\nAgree only if the portal owner sent it.\n\nRAW data sheet: ' + next.sheetId + '\nPayout Log: ' + next.logId))) {
+    cfg = next; lsSet('es.cfg', cfg);
   }
   cfg.rawTab = cfg.rawTab || 'RAW data';
   cfg.hd = cfg.hd || '';
