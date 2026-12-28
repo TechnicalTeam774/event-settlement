@@ -1361,7 +1361,7 @@ function esParseSalesGrid_(grid, bankSt, todayKey) {
       brand: find(function (c) { return /brand|merchant name|store/.test(c); }),
       tid: find(function (c) { return /(^|\s)tid$|^tid|terminal id/.test(c); }),
       acc: find(function (c) { return /account (number|no)|iban|acc(oun)?t? ?(no|num)/.test(c) || c === 'account'; }),
-      holder: find(function (c) { return /holder|beneficiary|creditor name/.test(c); }),
+      holder: find(function (c) { return /holder|beneficiary|creditor name|owner|^account name$|^name on (the )?account/.test(c); }),
       bank: find(function (c) { return /^bank( name)?$|bank name/.test(c); }),
       days: (function () { var d = find(function (c) { return /day/.test(c); }); return d >= 0 ? d : find(function (c) { return /^dates?$|^date /.test(c); }); })(),
       mid: find(function (c) { return /^mid$/.test(c); }),
