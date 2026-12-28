@@ -281,6 +281,17 @@ t('Kashier fee columns go to Rate % and VAT on import', function () {
   assert.strictEqual(p.unmatched.indexOf('PCC Selling Rate'), -1);
 });
 
+t('Sales file with an "ACCOUNT OWNER NAME" header reads it as the account holder', function () {
+  var g = [['Brand name', 'TID', 'BANK NAME', 'ACCOUNT NUMBER', 'ACCOUNT OWNER NAME', 'Date range', ''],
+    ['Demo Shop', '11112222333', 'NBE', '0001112223334445', 'Demo Owner', '14 to 27 December', ''],
+    ['Other Shop', '11112222444', 'CIB', '100000000001', 'Second Owner', '17 to 20 December', 'Returned amounts']];
+  var p = E.parseSalesGrid(g, E.bankState([]), 20261228);
+  assert.strictEqual(p.lines.length, 2);
+  assert.strictEqual(p.lines[0].holder, 'Demo Owner');
+  assert.strictEqual(p.lines[0].account, '0001112223334445');
+  assert.strictEqual(p.lines[1].from, 20261217); assert.strictEqual(p.lines[1].to, 20261220);
+});
+
 t('Rate % worked out from amount, VAT and Settlement Amount when the export leaves it empty; Rate EGP = amount x Rate %', function () {
   // real 20-Dec rows: 36 / VAT 0.08 / 35.38 -> 1.5; 55 / 0.20 / 53.37 -> 2.6; 25 / 0.05 / 24.57 ties to several rates
   assert.strictEqual(E.deriveRate(36, 0.08, 35.38), 1.5);
