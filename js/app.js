@@ -1059,11 +1059,55 @@ function viewImport() {
       (p.dupInside ? '<dt>Repeated inside the file</dt><dd>' + p.dupInside + ' (skipped)</dd>' : '') +
       (S.raw.dupTrx ? '<dt>Duplicates already in RAW data</dt><dd class="neg">' + plural(S.raw.dupTrx, 'TRX ID') + ' on more than one row (' + S.raw.dupRows + ' extra rows). They are counted once; see Data check to clean them.</dd>' : '') +
       '<dt>Dates read as</dt><dd>' + (p.order === 'DMY' ? 'day/month/year' : 'month/day/year') + (p.ambiguous ? ' <b class="neg">(the file does not prove it: check the dates above)</b>' : '') + '</dd>' +
+      (p.rateDerived || p.rateEmpty || p.egpFilled ? '<dt>Rate % and Rate EGP</dt><dd>' +
+        (p.rateDerived ? p.rateDerived + ' rows have no rate in the file: Rate % worked out from amount, VAT and Settlement Amount (it ties to the cent). ' : '') +
+        (p.egpFilled ? 'Rate EGP = amount x Rate % on ' + plural(p.egpFilled, 'row') + '. ' : '') +
+        (p.rateEmpty ? '<b class="neg">' + plural(p.rateEmpty, 'row') + ' keep Rate % empty</b> (no clear rate from the amounts).' : '') + '</dd>' : '') +
       (p.unmatched.length ? '<dt>Columns not kept</dt><dd><details><summary>' + plural(p.unmatched.length, 'column') + ' of the export are not in RAW data (card fees, BNPL details and so on)</summary>' + esc(p.unmatched.join(', ')) + '</details></dd>' : '') + '</dl>' +
       '<div class="row" style="margin-top:12px"><button class="btn primary" data-action="import-go"' + (fresh.length ? '' : ' disabled') + '>Add ' +
       plural(fresh.length, 'transaction') + ' to RAW data</button></div>' + rateFillHtml(p);
   }
-  return h + '</div>';
+  return h + '</div>' + sheetFillHtml();
+}
+
+/** Empty Rate % / Rate EGP on rows already in RAW data: fill them from each row's own amounts (no file needed). */
+function sheetFillHtml() {
+  if (!S.raw || !S.store || !S.store.sheetFillRows) return '';
+  var f = E.planSheetFill(S.store.sheetFillRows(S.raw));
+  if (!f.fill.length && !f.skip.length) return '';
+  var nR = f.fill.filter(function (x) { return x.setRate; }).length, nE = f.fill.filter(function (x) { return x.setEgp; }).length;
+  var rows = f.fill.map(function (x) { return x.row; });
+  return '<div class="panel" style="margin-top:16px"><h2>Empty Rate % and Rate EGP in RAW data</h2>' +
+    '<p class="sub">No file needed. Rate % is worked out from the row itself: amount - amount x Rate % - VAT = Settlement Amount, to the cent. ' +
+    'Rate EGP = amount x Rate %. Only empty cells are written; amounts, VAT, Settlement Amount and Settleted are not touched.</p>' +
+    '<dl class="small" style="display:grid;grid-template-columns:auto 1fr;gap:4px 16px">' +
+    '<dt>Can be filled</dt><dd><b>' + f.fill.length + '</b> rows' + (rows.length ? ' (rows ' + rows[0] + ' to ' + rows[rows.length - 1] + ')' : '') +
+    ': Rate % on ' + nR + ', Rate EGP on ' + nE + '</dd>' +
+    '<dt>Already filled</dt><dd>' + f.done + '</dd>' +
+    (f.skip.length ? '<dt>Left empty</dt><dd class="neg">' + f.skip.length + '<details><summary>Why</summary><ul>' +
+      f.skip.slice(0, 30).map(function (x) { return '<li>' + esc('Row ' + x.row + ' ' + x.trx + ': ' + x.why) + '</li>'; }).join('') + (f.skip.length > 30 ? '<li>... and ' + (f.skip.length - 30) + ' more</li>' : '') + '</ul></details></dd>' : '') +
+    '</dl><div class="row" style="margin-top:12px"><button class="btn" data-action="sheet-fill"' + (f.fill.length ? '' : ' disabled') + '>Fill Rate % and Rate EGP on ' + plural(f.fill.length, 'row') + '</button></div></div>';
+}
+function sheetFill() {
+  if (!sessionOk()) return;
+  var f = E.planSheetFill(S.store.sheetFillRows(S.raw));
+  if (!f.fill.length) return;
+  modal({ title: 'Fill Rate % and Rate EGP?', html: '<p>The tool writes into the empty Rate % and Rate EGP cells of <b>' + f.fill.length +
+    '</b> rows of RAW data. Nothing else changes. RAW data is read again right before writing, and the cells are checked after.</p>', ok: 'Fill' }).then(function (yes) {
+    if (!yes) return;
+    busy('Starting');
+    S.store.fillFromSheet(busyStep).then(function (out) {
+      return S.store.loadRaw(busyStep).then(function (raw) {
+        setData(raw, S.log); done();
+        if (out.bad.length) {
+          modal({ title: 'Check RAW data now', html: '<div class="alert err">' + esc(out.bad.length + ' row(s) do not show what was written: ' + out.bad.slice(0, 5).join('; ')) + '</div>', ok: 'OK', cancel: false });
+        }
+        S.imp.result = 'Rate % and Rate EGP written on ' + plural(out.written, 'row') + ' and checked after writing.' +
+          (out.skip.length ? ' ' + out.skip.length + ' left empty (see the list).' : '');
+        renderView();
+      });
+    }).catch(function (e) { done(); modal({ title: 'Nothing was written', html: '<div class="alert err">' + esc(e.message) + '</div>', ok: 'OK', cancel: false }); });
+  });
 }
 
 /** Rows of this file already in RAW data whose Rate % or VAT is empty: offer to fill them from the file. */
@@ -1730,6 +1774,7 @@ root.addEventListener('click', function (e) {
     case 'payout-breakdown': payoutBreakdown(el.getAttribute('data-batch')); break;
     case 'import-go': importGo(); break;
     case 'import-fill': importFill(); break;
+    case 'sheet-fill': sheetFill(); break;
     case 'fix-dates': fixDates(); break;
     case 'check-export': checkExport(); break;
     case 'copy-link':

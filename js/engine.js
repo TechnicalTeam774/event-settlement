@@ -737,6 +737,8 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
     return esParseTextDate_(v, order);
   };
   var errs = [], seen = {}, rows = [], dupInside = 0, width = rhdr.length;
+  var rateDerived = 0, rateEmpty = 0, egpFilled = 0;
+  var known = map[rhdr.indexOf('rate %')] !== undefined ? esKnownRates_(data.map(function (d) { return d.r[map[rhdr.indexOf('rate %')]]; })) : {};
   data.forEach(function (d) {
     var trx = String(d.r[map[kTrx]] === undefined || d.r[map[kTrx]] === null ? '' : d.r[map[kTrx]]).trim();
     if (!trx) { errs.push('Row ' + d.line + ': TRX ID is empty'); return; }
@@ -759,7 +761,21 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
       else vals[k] = esImportCell_(v, order);
     });
     if (kAA >= 0) vals[kAA] = '0';
-    var kRate = rhdr.indexOf('rate %'), kVat = rhdr.indexOf('vat');
+    var kRate = rhdr.indexOf('rate %'), kVat = rhdr.indexOf('vat'), kEgp = rhdr.indexOf('rate egp'), kAmount = rhdr.indexOf('amount');
+    var rateCell = kRate >= 0 && map[kRate] !== undefined ? d.r[map[kRate]] : '';
+    var fileRate = rateCell === '' || rateCell === null || rateCell === undefined || String(rateCell).trim() === '' ? NaN : esNum_(rateCell);
+    var rowRate = fileRate;
+    if (kRate >= 0 && kVat >= 0 && kAmount >= 0) {
+      if (isNaN(fileRate) && typeof vals[kVat] === 'number') {
+        // the export left the rate empty: work it out from amount - amount x rate% - VAT = Settlement Amount
+        rowRate = esDeriveRate_(vals[kAmount], vals[kVat], vals[kAmt], known);
+        if (!isNaN(rowRate)) { vals[kRate] = rowRate; rateDerived++; } else rateEmpty++;
+      } else if (isNaN(fileRate)) rateEmpty++;
+      if (kEgp >= 0 && map[kEgp] === undefined && !isNaN(rowRate)) {
+        var egp = esRateEgp_(vals[kAmount], rowRate);
+        if (!isNaN(egp)) { vals[kEgp] = egp; egpFilled++; }
+      }
+    }
     rows.push({ trx: trx, dk: dk, tid: esNormTid_(d.r[map[kTid]]), values: vals,
       rate: kRate >= 0 && map[kRate] !== undefined ? esNum_(d.r[map[kRate]]) : NaN,
       vat: kVat >= 0 && map[kVat] !== undefined ? esNum_(d.r[map[kVat]]) : NaN,
@@ -770,7 +786,9 @@ function esPlanImport_(all, rhdr, todayKey, ambiguousOrder) {
     return { fatal: errs.slice(0, 12).join('\n') + (errs.length > 12 ? '\n... and ' + (errs.length - 12) + ' more' : '') };
   }
   return { rows: rows, order: order, ambiguous: ambiguous, dupInside: dupInside, unmatched: unmatched, dropped: dropped,
-    jStatus: jStatus, jType: jType, mappedCols: map, kDate: kDate, kTime: kTime, kAA: kAA };
+    jStatus: jStatus, jType: jType, mappedCols: map, kDate: kDate, kTime: kTime, kAA: kAA,
+    rateDerived: rateDerived, rateEmpty: rateEmpty, egpFilled: egpFilled,
+    filledCols: [rhdr.indexOf('rate %'), rhdr.indexOf('rate egp')].filter(function (k) { return k >= 0; }) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -808,10 +826,68 @@ function esPlanRateFill_(sheetRows, plan) {
   return out;
 }
 
+/**
+ * Rate % from the amounts alone: amount - amount x rate% - VAT = Settlement Amount.
+ * The result is rounded to 0.05 and kept only when it ties back within 0.015 and lies in (0, 10]. Else NaN.
+ */
+function esDeriveRate_(amount, vat, settle, known) {
+  var a = Math.abs(esNum_(amount)), v = Math.abs(esNum_(vat)), s = Math.abs(esNum_(settle));
+  if (isNaN(a) || isNaN(v) || isNaN(s) || a < 1 || amount === '' || vat === '' || settle === '') return NaN;
+  var mid = Math.round((a - v - s) / a * 100 * 20), ties = [];
+  for (var k = mid - 20; k <= mid + 20; k++) {
+    var r = k / 20;
+    if (r > 0 && r <= 10 && Math.abs(a - a * r / 100 - v - s) <= 0.015) ties.push(Number(r.toFixed(2)));
+  }
+  if (ties.length === 1) return ties[0];
+  // small amounts: several rates give the same cents; keep the one rate this sheet or file already uses, if only one does
+  var hit = ties.filter(function (r) { return known && known[r]; });
+  return hit.length === 1 ? hit[0] : NaN;
+}
+
+/** Rates (Rate %) used at least 5 times in a list of values -> {rate: 1}. */
+function esKnownRates_(list) {
+  var n = {}, out = {};
+  list.forEach(function (v) { var r = esNum_(v); if (v !== '' && v !== null && v !== undefined && r > 0 && r <= 10) n[r] = (n[r] || 0) + 1; });
+  Object.keys(n).forEach(function (r) { if (n[r] >= 5) out[Number(r)] = 1; });
+  return out;
+}
+
+/** Rate EGP = |amount| x Rate % / 100, two decimals (same rounding as the rows already in RAW data). */
+function esRateEgp_(amount, rate) {
+  var a = Math.abs(esNum_(amount)), r = esNum_(rate);
+  if (isNaN(a) || isNaN(r) || amount === '' || rate === '') return NaN;
+  return Number((a * r / 100).toFixed(2));
+}
+
+/**
+ * Fill empty Rate % and Rate EGP cells on rows already in RAW data, from the row itself (no export file).
+ * rows: [{row, trx, rate, egp, vat, amount, settle}]. Rate % is written only when it ties back (esDeriveRate_);
+ * Rate EGP only when Rate % is there (or was just worked out). Returns {fill: [{row, trx, rate, egp, setRate, setEgp}], skip, done}.
+ */
+function esPlanSheetFill_(rows) {
+  var out = { fill: [], skip: [], done: 0 }, known = esKnownRates_(rows.map(function (r) { return r.rate; }));
+  var empty = function (v) { return v === '' || v === null || v === undefined; };
+  rows.forEach(function (r) {
+    if (!r.trx) return;
+    var eR = empty(r.rate), eE = empty(r.egp);
+    if (!eR && !eE) { out.done++; return; }
+    var rate = eR ? esDeriveRate_(r.amount, r.vat, r.settle, known) : esNum_(r.rate);
+    if (isNaN(rate)) {
+      out.skip.push({ row: r.row, trx: r.trx, why: empty(r.vat) ? 'VAT is empty too' :
+        'amount ' + r.amount + ', VAT ' + r.vat + ' and Settlement Amount ' + r.settle + ' do not give a clear Rate %' });
+      return;
+    }
+    var egp = eE ? esRateEgp_(r.amount, rate) : NaN;
+    if (eE && isNaN(egp)) { if (!eR) { out.skip.push({ row: r.row, trx: r.trx, why: 'amount is empty' }); return; } eE = false; }
+    out.fill.push({ row: r.row, trx: r.trx, rate: rate, egp: egp, setRate: eR, setEgp: eE });
+  });
+  return out;
+}
+
 /** Column names (normalized header text) the tool reads from RAW data. */
 var ES_RAW_FIELDS = ['mid', 'storename', 'status', 'trx id', 'type', 'date', 'time', 'amount', 'card type',
   'card num', 'auth id', 'settlement amount', 'settleted', 'settlement status', 'terminalid', 'tid',
-  'currency', 'captured method', 'transaction amount', 'channel', 'rate %', 'vat'];
+  'currency', 'captured method', 'transaction amount', 'channel', 'rate %', 'vat', 'rate egp'];
 var ES_RAW_REQUIRED = ['mid', 'status', 'trx id', 'date', 'settlement amount', 'settleted', 'tid'];
 
 /** Header row (array of cell values) -> {name: 1-based column index}. Missing required names -> {missing}. */
@@ -869,7 +945,7 @@ function esRecsFromColumns_(cols, n, todayKey) {
       card: String(val('card num', i)).trim(), auth: String(val('auth id', i)).trim(),
       currency: String(val('currency', i)).trim(), method: String(val('captured method', i)).trim(),
       trxAmount: val('transaction amount', i), channel: String(val('channel', i)).trim(),
-      rate: val('rate %', i), vat: val('vat', i),
+      rate: val('rate %', i), vat: val('vat', i), rateEgp: val('rate egp', i),
       termId: String(val('terminalid', i)).trim(), stLabel: String(val('settlement status', i)).trim().toUpperCase()
     };
     recs.push(r);
@@ -1389,7 +1465,7 @@ function esTodayKey_(now) {
 // == PURE END ==
 
 var api = {
-  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, IMPORT_ALIASES: ES_IMPORT_ALIASES, typeOk: esTypeOk_, approved: esApproved_, counts: esCounts_, signedC: esSignedC_, BANK_HEADERS: ES_BANK_HEADERS, BANK_YELLOW: ES_BANK_YELLOW, BANKS: ES_BANKS, SWIFT: ES_SWIFT, bankGuess: esBankGuess_, bankHits: esBankHits_, bankInfo: esBankInfo_, bankResolve: esBankResolve_, trxKey: esTrxKey_, planRateFill: esPlanRateFill_, midTotals: esMidTotals_, shiftMonth: esShiftMonth_,
+  EPOCH: ES_EPOCH, MON: ES_MON, BANK_SEED: ES_BANK_SEED, IMPORT_ALIASES: ES_IMPORT_ALIASES, typeOk: esTypeOk_, approved: esApproved_, counts: esCounts_, signedC: esSignedC_, BANK_HEADERS: ES_BANK_HEADERS, BANK_YELLOW: ES_BANK_YELLOW, BANKS: ES_BANKS, SWIFT: ES_SWIFT, bankGuess: esBankGuess_, bankHits: esBankHits_, bankInfo: esBankInfo_, bankResolve: esBankResolve_, trxKey: esTrxKey_, planRateFill: esPlanRateFill_, planSheetFill: esPlanSheetFill_, deriveRate: esDeriveRate_, rateEgp: esRateEgp_, midTotals: esMidTotals_, shiftMonth: esShiftMonth_,
   RAW_FIELDS: ES_RAW_FIELDS, RAW_REQUIRED: ES_RAW_REQUIRED,
   isDate: esIsDate_, key: esKey_, keyParts: esKeyParts_, validYMD: esValidYMD_, serialToKey: esSerialToKey_,
   keyToSerial: esKeyToSerial_, addDays: esAddDays_, keyLabel: esKeyLabel_, payLabel: esPayLabel_, keyDMY: esKeyDMY_,
