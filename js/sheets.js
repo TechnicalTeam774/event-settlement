@@ -663,7 +663,7 @@ Store.prototype.importRows = function (plan, onStep) {
         var copied = [];
         Object.keys(srcRow).forEach(function (k) {
           var col = +k;
-          if (plan.mappedCols[col] !== undefined || col === plan.kAA) return;
+          if (plan.mappedCols[col] !== undefined || col === plan.kAA || (plan.filledCols || []).indexOf(col) >= 0) return;
           copied.push(col);
           requests.push({ copyPaste: { source: grid(raw.gid, srcRow[col], srcRow[col], col), destination: grid(raw.gid, start, end, col), pasteType: 'PASTE_FORMULA' } });
         });
@@ -730,6 +730,55 @@ Store.prototype.fillRates = function (plan, onStep) {
         res.fill.forEach(function (f) {
           var i = f.row - 1;
           if (E.trxKey(T[i]) !== E.trxKey(f.trx) || E.num(R[i]) !== f.rate || Math.abs(E.num(V[i]) - f.vat) > 0.001) bad.push(f.trx + ' (row ' + f.row + ')');
+        });
+        return { written: res.fill.length, skip: res.skip, done: res.done, bad: bad };
+      });
+    });
+  });
+};
+
+/* ---------- Fill empty Rate % and Rate EGP from the row itself ---------- */
+function sheetFillRows(raw) {
+  return raw.recs.map(function (x) {
+    return { row: x.row, trx: x.trx, rate: x.rate, egp: x.rateEgp, vat: x.vat, amount: x.amount === null ? '' : x.amount, settle: x.amtBad ? '' : Math.abs(x.amtC) / 100 };
+  });
+}
+Store.prototype.sheetFillRows = sheetFillRows;
+/** Writes only empty Rate % / Rate EGP cells, after a fresh read, then reads them back. Nothing else is touched. */
+Store.prototype.fillFromSheet = function (onStep) {
+  var self = this, c = this.cfg, step = onStep || function () {}, tab = c.rawTab || 'RAW data';
+  return this.withLock('Fill Rate % and Rate EGP', function () {
+    var raw, res, cR, cE;
+    return self.loadRaw(step).then(function (r) {
+      raw = r;
+      if (!raw.hm['rate %'] || !raw.hm['rate egp']) throw new Error('RAW data has no "Rate %" or "Rate EGP" column. Nothing was written.');
+      cR = E.colLetter(raw.hm['rate %']); cE = E.colLetter(raw.hm['rate egp']);
+      res = E.planSheetFill(sheetFillRows(raw));
+      if (!res.fill.length) return null;
+      var data = [];
+      var add = function (col, key, flag) {
+        var rows = res.fill.filter(function (f) { return f[flag]; }), byRow = {};
+        rows.forEach(function (f) { byRow[f.row] = f[key]; });
+        E.rowRuns(rows.map(function (f) { return f.row; })).forEach(function (run) {
+          var vals = [];
+          for (var q = run.start; q <= run.end; q++) vals.push([byRow[q]]);
+          data.push({ range: quoteTab(tab) + '!' + col + run.start + ':' + col + run.end, values: vals });
+        });
+      };
+      add(cR, 'rate', 'setRate'); add(cE, 'egp', 'setEgp');
+      step('Writing Rate % and Rate EGP on ' + res.fill.length + ' rows');
+      return self.client.update(c.sheetId, data, 'RAW');
+    }).then(function (w) {
+      if (w === null) return { written: 0, skip: res.skip, done: res.done, bad: [] };
+      step('Checking what was written');
+      var last = raw.lastRow, tc = E.colLetter(raw.hm['trx id']);
+      return self.client.batchGet(c.sheetId, [quoteTab(tab) + '!' + cR + '1:' + cR + last, quoteTab(tab) + '!' + cE + '1:' + cE + last,
+        quoteTab(tab) + '!' + tc + '1:' + tc + last], { major: 'COLUMNS' }).then(function (vrs) {
+        var col = function (i) { return (vrs[i] && vrs[i].values && vrs[i].values[0]) || []; };
+        var R = col(0), G = col(1), T = col(2), bad = [];
+        res.fill.forEach(function (f) {
+          var i = f.row - 1;
+          if (E.trxKey(T[i]) !== E.trxKey(f.trx) || (f.setRate && E.num(R[i]) !== f.rate) || (f.setEgp && Math.abs(E.num(G[i]) - f.egp) > 0.001)) bad.push(f.trx + ' (row ' + f.row + ')');
         });
         return { written: res.fill.length, skip: res.skip, done: res.done, bad: bad };
       });

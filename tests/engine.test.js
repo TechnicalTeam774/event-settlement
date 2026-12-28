@@ -281,6 +281,51 @@ t('Kashier fee columns go to Rate % and VAT on import', function () {
   assert.strictEqual(p.unmatched.indexOf('PCC Selling Rate'), -1);
 });
 
+t('Rate % worked out from amount, VAT and Settlement Amount when the export leaves it empty; Rate EGP = amount x Rate %', function () {
+  // real 20-Dec rows: 36 / VAT 0.08 / 35.38 -> 1.5; 55 / 0.20 / 53.37 -> 2.6; 25 / 0.05 / 24.57 ties to several rates
+  assert.strictEqual(E.deriveRate(36, 0.08, 35.38), 1.5);
+  assert.strictEqual(E.deriveRate(55, 0.2, 53.37), 2.6);
+  assert.ok(isNaN(E.deriveRate(25, 0.05, 24.57)), 'small amount: more than one rate ties');
+  assert.strictEqual(E.deriveRate(25, 0.05, 24.57, { 1.5: 1, 2.6: 1 }), 1.5, 'the one rate the sheet uses wins');
+  assert.ok(isNaN(E.deriveRate(100, 0.2, 80)), 'a 19.8% "rate" is not a card rate: kept only in (0, 10]');
+  assert.ok(isNaN(E.deriveRate(100, '', 98.3)), 'no VAT, no rate');
+  assert.strictEqual(E.rateEgp(123, 1.5), 1.84); assert.strictEqual(E.rateEgp(4800, 1.5), 72); assert.strictEqual(E.rateEgp(55, 2.6), 1.43);
+  var head = EXPORT_HEAD.concat(['PCC Selling Rate', 'PCC Vat']);
+  var p = E.planImport([head,
+    ex('TX-3000001', 'PAYMENT', 'Approved', '05/12/2026', '10:00:00', 1350, 1326.91, '111').concat([1.5, 2.84]),
+    ex('TX-3000002', 'PAYMENT', 'Approved', '05/12/2026', '11:00:00', 36, 35.38, '111').concat(['', 0.08]),
+    ex('TX-3000003', 'PAYMENT', 'Approved', '05/12/2026', '12:00:00', 50, 40, '111').concat(['', 0.1])], RH, 20261211);
+  var v = function (i, c) { return p.rows[i].values[RH.indexOf(c)]; };
+  assert.strictEqual(v(0, 'rate %'), 1.5); assert.strictEqual(v(0, 'rate egp'), 20.25);
+  assert.strictEqual(v(1, 'rate %'), 1.5); assert.strictEqual(v(1, 'rate egp'), 0.54);
+  assert.strictEqual(v(2, 'rate %'), '', 'does not tie: stays empty'); assert.strictEqual(v(2, 'rate egp'), '');
+  assert.strictEqual(p.rateDerived, 1); assert.strictEqual(p.rateEmpty, 1); assert.strictEqual(p.egpFilled, 2);
+});
+
+ta('Fill Rate % and Rate EGP from the sheet itself: only empty cells, only when it ties, checked after writing', function () {
+  var d = demoStore(), sh = d.fake.books.raw.sheets[0], H = FK.RAW_HEADER;
+  var cT = H.indexOf('TRX ID'), cR = H.indexOf('Rate %'), cE = H.indexOf('Rate EGP'), cV = H.indexOf('VAT'), cA = H.indexOf('amount'), cS = H.indexOf('Settlement Amount');
+  var picked = [];
+  for (var r = 1; r < sh.cells.length && picked.length < 5; r++) {
+    var row = sh.cells[r];
+    if (row && row[cT] && /^TX-/.test(row[cT].v) && row[cV] && row[cA].v > 0) picked.push(r);
+  }
+  picked.forEach(function (r, i) { delete sh.cells[r][cR]; if (i === 4) sh.cells[r][cS] = { v: sh.cells[r][cS].v - 5 }; });
+  sh.cells[picked[3]][cE] = { v: 9.99 };   // a Rate EGP someone typed stays as it is
+  var before = JSON.stringify(sh.cells.map(function (row) { return row && [row[cA], row[cV], row[cS], row[H.indexOf('Settleted')]]; }));
+  return d.store.fillFromSheet().then(function (out) {
+    assert.deepStrictEqual(out.bad, []);
+    assert.ok(out.written > 100, 'every row with a rate gets Rate EGP (' + out.written + ')');
+    assert.ok(out.skip.some(function (x) { return x.row === picked[4] + 1; }), 'the row that does not tie is left empty');
+    picked.slice(0, 4).forEach(function (r) { assert.strictEqual(sh.cells[r][cR].v, 1.5); });
+    assert.ok(!sh.cells[picked[4]][cR], 'no Rate % where the amounts do not tie');
+    assert.strictEqual(sh.cells[picked[0]][cE].v, E.rateEgp(sh.cells[picked[0]][cA].v, 1.5));
+    assert.strictEqual(sh.cells[picked[3]][cE].v, 9.99);
+    assert.strictEqual(JSON.stringify(sh.cells.map(function (row) { return row && [row[cA], row[cV], row[cS], row[H.indexOf('Settleted')]]; })), before, 'amounts, VAT and Settleted untouched');
+    return d.store.fillFromSheet();
+  }).then(function (again) { assert.strictEqual(again.written, 0, 'second run writes nothing'); });
+});
+
 ta('Fill Rate % and VAT: only empty cells, only rows whose amounts tie, checked after writing', function () {
   var d = demoStore(), sh = d.fake.books.raw.sheets[0], H = FK.RAW_HEADER;
   var cT = H.indexOf('TRX ID'), cR = H.indexOf('Rate %'), cV = H.indexOf('VAT'), cA = H.indexOf('amount'), cS = H.indexOf('Settlement Amount');

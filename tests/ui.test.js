@@ -327,6 +327,16 @@ server.listen(0, async function () {
     ok('"Several TIDs" on Settle a TID opens the hand table; ' + picks.length + ' TIDs added by hand (10 rows), each with its own dates; "Bank file" alone downloads without Settle');
     await c2.close();
 
+    await pg.click('[data-action="go"][data-view="import"]');
+    await pg.waitForSelector('[data-action="sheet-fill"]');
+    var fillTxt = await pg.textContent('[data-action="sheet-fill"]');
+    assert.ok(/Fill Rate % and Rate EGP on [\d,]+ rows/.test(fillTxt), fillTxt);
+    await pg.click('[data-action="sheet-fill"]');
+    await pg.click('.modal .foot .btn.primary');
+    await pg.waitForFunction(function () { return /Rate % and Rate EGP written on [\d,]+ rows and checked after writing/.test(document.body.textContent); });
+    var egpLeft = await pg.evaluate(function () { return window.ESApp.state.raw.recs.filter(function (r) { return r.rate !== '' && r.rateEgp === ''; }).length; });
+    assert.strictEqual(egpLeft, 0, 'no row with a Rate % is left without Rate EGP');
+    ok('Import page: "' + fillTxt.trim() + '" writes empty Rate EGP from the rows themselves, no file needed');
     await pg.setViewportSize({ width: 412, height: 900 });
     for (var v of ['tid', 'batch', 'payouts', 'import']) {
       await pg.click('[data-action="go"][data-view="' + v + '"]');
